@@ -33,8 +33,8 @@ Tested and structured to run across Linux distributions (`Python 3.10+`, `GTK3`,
 ## Quick Install
 
 ```bash
-git clone https://github.com/realsamay/RAM-MANAGEMENT-.git
-cd RAM-MANAGEMENT-
+git clone https://github.com/realsamay/RAM-MANAGEMENT-PLUSS.git
+cd RAM-MANAGEMENT-PLUSS
 chmod +x install.sh
 ./install.sh
 sudo ~/.local/bin/ram-management-plus install-kernel   # Optional one-time root sysctl/zram/limits boost (reboot to apply zram size/limits)
