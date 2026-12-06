@@ -8,7 +8,8 @@
 
 ## Features
 
-- **In-RAM `lz4` Memory Compression (`zram`), Fast Writeback & HDD BFQ Tuning:** Compresses cold background pages in RAM before touching slow disk swap (`vm.swappiness=10` alongside disk swap or `120` zram-only; `vm.vfs_cache_pressure=50` so binaries & dentries stay hot; `vm.dirty_bytes=256 MiB` to prevent teardown `D`-state hangs; `bfq` I/O scheduler + `1 MiB` readahead on rotational HDDs via persistent udev rule). Never restarts already-mounted `/dev/zram` live to prevent kernel lockups.
+- **Zero-Fork Linux `ioprio_set` Syscall & MGLRU Anti-Thrashing:** Sets I/O QoS directly via `ioprio_set` (zero subprocess forks), enables Multi-Gen LRU working-set protection (`min_ttl_ms=1000`), configures `vm.swappiness=10`, `vm.vfs_cache_pressure=50`, `vm.dirty_bytes=256 MiB`, and persistent `bfq` + `1 MiB` rotational HDD readahead. Never restarts already-mounted `/dev/zram` live to prevent kernel lockups.
+- **Live Status Dot Panel Applet (`tray`):** Minimal colored indicator dot in your panel (`Green` normal → `Yellow` moderate → `Red` critical → **Blinking Red** on RAM overflow, **Purple** while a game is launched, **Blinking Yellow** when Auto Crash Shield stops a hang/crash).
 - **Auto Crash Prevention Shield (Zero Tab Killing):**
   - **Non-Destructive Hang Recovery:** Detects and resumes unintentionally stalled (`T`-state) processes via `SIGCONT` without ever sending `SIGTERM` to browser renderers (eliminating `Aw, Snap!` / `RESULT_CODE_HUNG` tab wipes while multitasking).
   - **IO-Safe Zram Headroom & Compositor Guard:** Gently reclaims background cold memory into `zram` strictly below `72%` zram fullness and skips reclaim whenever disk `io` PSI stalls (`>= 12%`) or a heavy app is closing; locks `128 MiB` `memory.low` + `cpu.weight=450` + high I/O priority on the desktop compositor (`cinnamon`, `gnome-shell`, `kwin`, `Xorg`) so closing multi-GB apps stays stutter-free.

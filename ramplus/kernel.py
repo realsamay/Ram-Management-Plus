@@ -134,15 +134,17 @@ def detect_kernel_tuning_status() -> Dict[str, Any]:
     vfs_cp = int(read_sysctl("vm.vfs_cache_pressure", "100") or 100)
     dirty_bytes = int(read_sysctl("vm.dirty_bytes", "0") or 0)
     swap = read_swap_stats()
-    # Consider tuned when dirty_bytes allows clean multi-100M teardown writes, vfs cache is retained, and zram is active
+    mglru_path = Path("/sys/kernel/mm/lru_gen/min_ttl_ms")
+    min_ttl_ms = int(mglru_path.read_text(encoding="utf-8").strip() or 0) if mglru_path.exists() else 1000
     has_zram = any(d["is_zram"] for d in swap["devices"])
     swappiness_ok = swappiness <= 25 if swap["disk_swap_total_kb"] > 0 else swappiness >= 80
-    tuned = has_zram and swappiness_ok and dirty_bytes >= 134217728 and vfs_cp <= 75
+    tuned = has_zram and swappiness_ok and dirty_bytes >= 134217728 and vfs_cp <= 75 and min_ttl_ms >= 500
     return {
         "tuned": tuned,
         "swappiness": swappiness,
         "vfs_cache_pressure": vfs_cp,
         "dirty_bytes": dirty_bytes,
+        "min_ttl_ms": min_ttl_ms,
         "zram_algo": swap["zram_algo"],
         "has_zram": has_zram,
         "disk_swap_prio_ok": all((d["prio"] <= 0) for d in swap["devices"] if not d["is_zram"]),
@@ -303,6 +305,14 @@ for q in /sys/block/*/queue; do
     echo 256 >"$q/read_ahead_kb" 2>/dev/null || true
   fi
 done
+if [ -f /sys/kernel/mm/lru_gen/min_ttl_ms ]; then
+  echo 1000 >/sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
+  mkdir -p /etc/tmpfiles.d
+  cat >/etc/tmpfiles.d/99-ramplus-mglru.conf <<'EOF'
+# RAM MANAGEMENT++: protect active working-set pages from immediate eviction
+w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000
+EOF
+fi
 
 echo "[6/6] Raising Dell AC unthrottle power cap (if present)..."
 if [ -f /usr/local/bin/dell-ac-unthrottle.py ]; then

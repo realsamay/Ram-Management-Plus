@@ -698,9 +698,12 @@ class RamPlusWindow(Gtk.Window):
         self.lbl_pressure.set_text(theme["pill_text"])
 
         k = p["kernel"]
-        self.btn_kernel.set_label(
-            f"Kernel Tuned ({p['zram_algo']}, sw={k['swappiness']})" if k["tuned"] else "Apply Kernel Tune"
-        )
+        if k["tuned"]:
+            self.btn_kernel.set_label(f"Kernel Tuned ({p['zram_algo']}, sw={k['swappiness']})")
+        elif k["has_zram"]:
+            self.btn_kernel.set_label("Upgrade Kernel Tune")
+        else:
+            self.btn_kernel.set_label("Apply Kernel Tune")
 
         self._syncing = True
         self.sw_engine.set_active(bool(self.cfg.get("engine_enabled", True)))

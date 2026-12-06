@@ -73,6 +73,9 @@ def main(argv: list[str]) -> int:
     if cmd == "ui":
         from ramplus.ui import launch_ui
         return launch_ui()
+    if cmd == "tray":
+        from ramplus.tray import launch_tray
+        return launch_tray()
     if cmd == "daemon":
         RamPlusDaemon().run()
         return 0
@@ -126,7 +129,7 @@ def main(argv: list[str]) -> int:
         return res.returncode
 
     print(
-        "Usage: ram-management-plus <ui|daemon|status|on|off|nap|wake|profile <auto|balanced|fps>|benchmark|install-kernel>",
+        "Usage: ram-management-plus <ui|tray|daemon|status|on|off|nap|wake|profile <auto|balanced|fps>|benchmark|install-kernel>",
         file=sys.stderr,
     )
     return 2

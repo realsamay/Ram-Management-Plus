@@ -18,9 +18,19 @@ if ! python3 -c "import gi; gi.require_version('Gtk', '3.0'); import cairo" 2>/d
   exit 1
 fi
 
-mkdir -p "${BIN_DIR}" "${APP_DIR}" "${USER_CONF_DIR}"
+mkdir -p "${BIN_DIR}" "${APP_DIR}" "${USER_CONF_DIR}" "${AUTOSTART_DIR}"
 ln -sf "${REPO_DIR}/ramplus/cli.py" "${BIN_DIR}/ram-management-plus"
 chmod +x "${REPO_DIR}/ramplus/cli.py"
+
+cat >"${AUTOSTART_DIR}/ram-management-plus-tray.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=RAM MANAGEMENT++ Status Dot
+Exec=${BIN_DIR}/ram-management-plus tray
+Hidden=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
 
 cat >"${APP_DIR}/ram-management-plus.desktop" <<EOF
 [Desktop Entry]
@@ -75,6 +85,10 @@ NoDisplay=true
 X-GNOME-Autostart-enabled=true
 EOF
   echo "[RAM++] Added XDG autostart fallback (non-systemd session)."
+fi
+
+if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  nohup "${BIN_DIR}/ram-management-plus" tray >/dev/null 2>&1 &
 fi
 
 echo "[RAM++] Installed! Launch 'RAM MANAGEMENT++' from your app menu or run: ram-management-plus"

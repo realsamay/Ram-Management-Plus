@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import atexit
+import ctypes
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -142,10 +144,15 @@ SHELL_WRAPPER_COMMS = frozenset({
 })
 
 
+_CFG_CACHE: Dict[str, Any] = {}
+_STATE_CACHE: Dict[str, Any] = {}
+_DEFAULT_CFG_JSON = json.dumps(DEFAULT_CONFIG)
+
+
 def load_config() -> Dict[str, Any]:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     if not CONFIG_FILE.exists():
-        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg = json.loads(_DEFAULT_CFG_JSON)
         if LEGACY_GB_CONFIG.exists():
             try:
                 old = json.loads(LEGACY_GB_CONFIG.read_text(encoding="utf-8"))
@@ -157,12 +164,20 @@ def load_config() -> Dict[str, Any]:
         save_config(cfg)
         return cfg
     try:
-        user_cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        merged = json.loads(json.dumps(DEFAULT_CONFIG))
-        merged.update(user_cfg)
-        return merged
+        st = CONFIG_FILE.stat()
+        key = (str(CONFIG_FILE), st.st_mtime_ns, st.st_size, st.st_ino)
+        raw_merged = _CFG_CACHE.get("json") if _CFG_CACHE.get("key") == key else None
+        if raw_merged is None:
+            user_cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            merged = json.loads(_DEFAULT_CFG_JSON)
+            merged.update(user_cfg)
+            raw_merged = json.dumps(merged)
+            _CFG_CACHE["key"] = key
+            _CFG_CACHE["json"] = raw_merged
+            return merged
+        return json.loads(raw_merged)
     except Exception:
-        return json.loads(json.dumps(DEFAULT_CONFIG))
+        return json.loads(_DEFAULT_CFG_JSON)
 
 
 def save_config(cfg: Dict[str, Any]) -> None:
@@ -170,13 +185,26 @@ def save_config(cfg: Dict[str, Any]) -> None:
     tmp = CONFIG_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, CONFIG_FILE)
+    _CFG_CACHE.clear()
 
 
 def load_state() -> Dict[str, Any]:
     if not STATE_FILE.exists():
         return {}
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        st = STATE_FILE.stat()
+        key = (str(STATE_FILE), st.st_mtime_ns, st.st_size, st.st_ino)
+        raw_json = _STATE_CACHE.get("json") if _STATE_CACHE.get("key") == key else None
+        if raw_json is None:
+            raw_json = STATE_FILE.read_text(encoding="utf-8")
+            data = json.loads(raw_json)
+            if not isinstance(data, dict):
+                return {}
+            _STATE_CACHE["key"] = key
+            _STATE_CACHE["json"] = raw_json
+            return data
+        data = json.loads(raw_json)
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -186,9 +214,11 @@ def save_state(state: Dict[str, Any]) -> None:
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, STATE_FILE)
+    _STATE_CACHE.clear()
 
 
 def clear_state() -> None:
+    _STATE_CACHE.clear()
     try:
         STATE_FILE.unlink(missing_ok=True)
     except OSError:
@@ -875,7 +905,7 @@ def auto_crash_prevent(
         else f"Shielded {reclaimed} background cgroups into zram safely (zero tabs killed)"
     )
     shields = list(state.get("crash_shields", []))
-    shields.append({"ts": time.strftime("%H:%M:%S"), "msg": msg})
+    shields.append({"ts": time.strftime("%H:%M:%S"), "epoch": round(time.time(), 3), "msg": msg})
     state["crash_shields"] = shields[-6:]
     save_state(state)
     print(f"[RAM++] Anti-Hang Shield: {msg}", flush=True)
@@ -900,17 +930,39 @@ def set_power_profile(mode: str) -> bool:
         return False
 
 
+_IOPRIO_SYSCALL_NR = {"x86_64": 251, "amd64": 251, "aarch64": 30}.get(platform.machine().lower())
+try:
+    _LIBC = ctypes.CDLL("libc.so.6", use_errno=True) if _IOPRIO_SYSCALL_NR else None
+except OSError:
+    _LIBC = None
+
+
+def _ioprio_value(background: Optional[bool]) -> int:
+    """Encodes Linux Best-Effort ioprio value without ever using IDLE (-c 3) to prevent RESULT_CODE_HUNG."""
+    prio = 4 if background is None else (6 if background else 1)
+    return (2 << 13) | prio
+
+
 def set_io_class(pids: List[int], background: Optional[bool]) -> None:
-    """Assigns Best-Effort I/O priority without ever using IDLE (-c 3), preventing browser RESULT_CODE_HUNG."""
-    if not pids or not shutil.which("ionice"):
+    """Sets Best-Effort I/O priority via direct ioprio_set syscall (0 forks) with ionice fallback."""
+    if not pids:
         return
-    if background is None:
-        args = ["ionice", "-c", "2", "-n", "4"]
-    elif background:
-        args = ["ionice", "-c", "2", "-n", "6"]
+    val = _ioprio_value(background)
+    fallback_pids: List[int] = []
+    if _LIBC is not None and _IOPRIO_SYSCALL_NR is not None:
+        for pid in pids:
+            try:
+                if _LIBC.syscall(_IOPRIO_SYSCALL_NR, 1, int(pid), val) != 0 and ctypes.get_errno() != 3:
+                    fallback_pids.append(pid)
+            except Exception:
+                fallback_pids.append(pid)
     else:
-        args = ["ionice", "-c", "2", "-n", "1"]
-    for pid in pids:
+        fallback_pids = list(pids)
+    if not fallback_pids or not shutil.which("ionice"):
+        return
+    prio = val & 0x1FFF
+    args = ["ionice", "-c", "2", "-n", str(prio)]
+    for pid in fallback_pids:
         subprocess.run([*args, "-p", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -1326,6 +1378,9 @@ class RamPlusDaemon:
         self._closing_until: Dict[str, float] = {}
         self._prev_label_rss: Dict[str, int] = {}
         self._prev_label_counts: Dict[str, int] = {}
+        self._label_pids: Dict[str, Set[int]] = {}
+        self._compositor_pids: Set[int] = set()
+        self._prev_focused_label: Optional[str] = None
         self._reclaim_pause_until: float = 0.0
         self._prewarm_thread: Optional[threading.Thread] = None
         self._prewarm_abort: bool = False
@@ -1523,14 +1578,14 @@ class RamPlusDaemon:
 
             state = load_state()
 
-            # Event-driven Focus-Wake (~1ms latency when xprop -spy triggers, ~0% idle CPU)
-            wid = self._focus_watcher.latest_wid or get_active_window_id()
+            # Use event-driven xprop -spy wid directly without re-forking xprop every 0.4s when desktop focused
+            wid = self._focus_watcher.latest_wid if self._focus_watcher._proc else get_active_window_id()
             if wid != last_wid or "not responding" in (last_win_info.get("wm_name") or ""):
                 last_win_info = get_focused_window_info(wid)
                 last_wid = wid
             focused_label = match_window_label(last_win_info, cfg, cached_procs_by_pid or None)
 
-            # Always track newly spawned processes every ~200ms for instant launch turbo + asset readahead
+            # Fast 200ms spawn + close detector: accelerate newly launched apps and exiting heavy apps immediately
             try:
                 cur_pid_nums = {int(e.name) for e in os.scandir("/proc") if e.name.isdigit()}
             except OSError:
@@ -1539,7 +1594,20 @@ class RamPlusDaemon:
                 new_pids = cur_pid_nums - prev_fast_pids
                 if new_pids:
                     self._wake_new_launchers(new_pids, None, state, cfg, now)
+                gone_pids = prev_fast_pids - cur_pid_nums
+                if gone_pids:
+                    closing_boost_pids: List[int] = []
+                    for lbl, tracked in list(self._label_pids.items()):
+                        lost = gone_pids & tracked
+                        if lost and (self._prev_label_rss.get(lbl, 0) >= 81920 or lbl == self._prev_focused_label):
+                            self._reclaim_pause_until = max(self._reclaim_pause_until, now + 6.0)
+                            self._closing_until[lbl] = max(self._closing_until.get(lbl, 0.0), now + 8.0)
+                            closing_boost_pids.extend(pid for pid in (tracked & cur_pid_nums))
+                    if closing_boost_pids:
+                        set_io_class(closing_boost_pids + list(self._compositor_pids), background=False)
             prev_fast_pids = cur_pid_nums
+            if focused_label:
+                self._prev_focused_label = focused_label
             self._focus_wake_pass(focused_label, last_win_info.get("pid"), state, cfg)
 
             poll_sec = float(cfg.get("poll_interval_seconds", 2.0))
@@ -1553,7 +1621,9 @@ class RamPlusDaemon:
             procs_by_pid = {p["pid"]: p for p in procs}
             cached_procs_by_pid = procs_by_pid
             prev_fast_pids = set(procs_by_pid)
-            last_win_info = get_focused_window_info(wid)
+            if wid != last_wid:
+                last_win_info = get_focused_window_info(wid)
+                last_wid = wid
             focused_label = match_window_label(last_win_info, cfg, procs_by_pid)
             self._focus_wake_pass(focused_label, last_win_info.get("pid"), state, cfg)
 
@@ -1571,13 +1641,17 @@ class RamPlusDaemon:
                 save_state(state)
             game_names, game_pids = detect_running_games(procs, cfg)
             game_pid_set = set(game_pids)
+            if state.get("games_running", []) != game_names:
+                state["games_running"] = game_names
+                save_state(state)
 
-            # Async IO-safe Smart Pre-Warm: populate Page Cache when RAM has >=18% headroom and disk I/O is quiet
+            # Async IO-safe Smart Pre-Warm: populate Page Cache when RAM has >=18% headroom and HDD I/O is quiet
             if (
                 not game_pids
                 and cfg.get("prewarm_apps_enabled", True)
                 and pressure["avail_pct"] >= 18.0
-                and pressure.get("psi_io_some10", 0.0) < 12.0
+                and pressure.get("psi_io_some10", 0.0) < 5.0
+                and pressure.get("disk_swap_used_mb", 0) < 64
                 and now >= self._reclaim_pause_until
                 and (now - last_prewarm) >= 90.0
             ):
@@ -1627,6 +1701,8 @@ class RamPlusDaemon:
                         self._closing_until[lbl] = max(self._closing_until.get(lbl, 0.0), now + 8.0)
             self._prev_label_rss = cur_label_rss
             self._prev_label_counts = cur_label_counts
+            self._label_pids = {lbl: {p["pid"] for p in plist} for lbl, plist in grouped.items()}
+            self._compositor_pids = compositor_pids
             self._closing_until = {lbl: ts for lbl, ts in self._closing_until.items() if ts > now}
             self._launch_boost_until = {lbl: ts for lbl, ts in self._launch_boost_until.items() if ts > now}
             closing_labels = set(self._closing_until)
@@ -1660,20 +1736,12 @@ class RamPlusDaemon:
                     if cur_pwr and cur_pwr != "performance":
                         state["prev_power_profile"] = cur_pwr
                         set_power_profile("performance")
-                # Freeze only safe non-IPC workers if any; GUI/browser apps stay live under cgroup QoS
-                to_freeze = []
-                for label, plist in grouped.items():
-                    if label == focused_label or label in audio_labels or label in protected:
-                        continue
-                    if (wall_now - self._label_last_active.get(label, wall_now)) < 15.0:
-                        continue
-                    for p in select_nap_pids(plist):
-                        to_freeze.append({**p, "label": label})
-                freeze_records(to_freeze, "gameboost", state)
                 new_game_pids = [pid for pid in game_pids if pid not in self._boosted_once_pids]
                 if new_game_pids:
                     boost_game_processes(new_game_pids, int(cfg.get("boost_nice", -10)))
                     self._boosted_once_pids.update(new_game_pids)
+                    for pid in new_game_pids:
+                        self._io_tier[pid] = "fg"
                 self._boosted_once_pids &= game_pid_set
                 save_state(state)
                 if not was_game_notified(state):
@@ -1721,24 +1789,6 @@ class RamPlusDaemon:
                     if eff != self._last_synced_profile:
                         apply_sober_profile(eff)
                         self._last_synced_profile = eff
-
-                # 2. Smart Adaptive App Nap (non-IPC workers only) + zram-safe cgroup QoS
-                if cfg.get("app_nap_enabled", True):
-                    base_idle = float(cfg.get("app_nap_idle_seconds", 45))
-                    nap_targets = []
-                    for label, plist in grouped.items():
-                        if label == focused_label or label in audio_labels or label in busy_labels or label in protected:
-                            continue
-                        idle_for = wall_now - self._label_last_active.get(label, wall_now)
-                        idle_limit = self.habits.effective_idle_seconds(label, base_idle, pressure["level"])
-                        if idle_for >= idle_limit:
-                            for p in select_nap_pids(plist):
-                                nap_targets.append({**p, "label": label})
-                    if nap_targets:
-                        added = freeze_records(nap_targets, "app_nap", state)
-                        if added:
-                            save_state(state)
-                            print(f"[RAM++] App Nap froze {added} idle procs (pressure={pressure['level']}).", flush=True)
 
             # Learn real binary exe paths + apply transition-cached I/O QoS (no per-tick forks)
             for label, plist in grouped.items():
@@ -1831,3 +1881,40 @@ class RamPlusDaemon:
 
 def was_game_notified(state: Dict[str, Any]) -> bool:
     return bool(state.get("notified_gb"))
+
+
+def compute_tray_dot_state(
+    pressure: Dict[str, Any],
+    state: Dict[str, Any],
+    cfg: Dict[str, Any],
+    wall_now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Maps live RAM pressure, overflow, crash-shield prevention, and launched games to tray dot color/blink."""
+    now_ts = time.time() if wall_now is None else wall_now
+    if not cfg.get("engine_enabled", True):
+        return {"color": "off", "blink": False, "reason": "Engine Paused"}
+
+    shields = state.get("crash_shields") or []
+    if shields:
+        last_epoch = float(shields[-1].get("epoch", 0.0))
+        if (now_ts - last_epoch) <= 12.0:
+            return {"color": "yellow", "blink": True, "reason": shields[-1].get("msg", "Crash Shield Active")}
+
+    avail_pct = float(pressure.get("avail_pct", 100.0))
+    psi_full = float(pressure.get("psi_mem_full10", 0.0))
+    disk_swap = int(pressure.get("disk_swap_used_mb", 0))
+    zram_pct = float(pressure.get("zram_used_pct", 0.0))
+    if avail_pct < 10.0 or psi_full >= 10.0 or disk_swap >= 256 or zram_pct >= 92.0:
+        return {"color": "red", "blink": True, "reason": f"RAM Overflowing ({avail_pct:.1f}% free)"}
+
+    games = state.get("games") or state.get("games_running") or []
+    if state.get("gameboost_active") or games:
+        gtxt = ", ".join(games) if games else "Game Active"
+        return {"color": "purple", "blink": False, "reason": f"GameBoost: {gtxt}"}
+
+    level = pressure.get("level", "NORMAL")
+    if level == "CRITICAL":
+        return {"color": "red", "blink": False, "reason": f"Pressure Critical ({avail_pct:.1f}% free)"}
+    if level == "ELEVATED":
+        return {"color": "yellow", "blink": False, "reason": f"Pressure Moderate ({avail_pct:.1f}% free)"}
+    return {"color": "green", "blink": False, "reason": f"Normal ({avail_pct:.1f}% free)"}

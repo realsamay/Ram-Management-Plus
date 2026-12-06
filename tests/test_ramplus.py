@@ -242,7 +242,16 @@ class RamManagementPlusTests(unittest.TestCase):
 
     def test_no_idle_io_starvation_game_focus_and_zram_ceiling(self):
         cfg = json.loads(json.dumps(engine.DEFAULT_CONFIG))
-        with mock.patch("shutil.which", return_value="/usr/bin/ionice"), \
+        self.assertEqual(engine._ioprio_value(True), (2 << 13) | 6)
+        self.assertEqual(engine._ioprio_value(False), (2 << 13) | 1)
+        self.assertEqual(engine._ioprio_value(None), (2 << 13) | 4)
+
+        # Direct syscall path makes zero subprocess forks; fallback uses ionice BE-6 (never Idle class 3)
+        with mock.patch("subprocess.run") as mrun:
+            engine.set_io_class([os.getpid()], background=False)
+            mrun.assert_not_called()
+        with mock.patch.object(engine, "_LIBC", None), \
+             mock.patch("shutil.which", return_value="/usr/bin/ionice"), \
              mock.patch("subprocess.run") as mrun:
             engine.set_io_class([4242], background=True)
             cmd = mrun.call_args[0][0]
@@ -281,6 +290,8 @@ class RamManagementPlusTests(unittest.TestCase):
         self.assertIn("vm.vfs_cache_pressure = 50", script)
         self.assertIn("vm.dirty_bytes = 268435456", script)
         self.assertIn("60-ramplus-io-scheduler.rules", script)
+        self.assertIn("99-ramplus-mglru.conf", script)
+        self.assertIn("/sys/kernel/mm/lru_gen/min_ttl_ms", script)
         chk = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
         self.assertEqual(chk.returncode, 0, chk.stderr)
 
@@ -288,6 +299,59 @@ class RamManagementPlusTests(unittest.TestCase):
             with mock.patch("subprocess.check_output") as msub:
                 self.assertIsNone(engine.set_cinnamon_animations(False))
                 msub.assert_not_called()
+
+    def test_tray_dot_states_and_icons_and_cache(self):
+        from ramplus import tray
+
+        cfg = json.loads(json.dumps(engine.DEFAULT_CONFIG))
+        self.assertEqual(
+            engine.compute_tray_dot_state({"level": "NORMAL", "avail_pct": 45.0}, {}, cfg)["color"],
+            "green",
+        )
+        self.assertEqual(
+            engine.compute_tray_dot_state({"level": "ELEVATED", "avail_pct": 20.0}, {}, cfg)["color"],
+            "yellow",
+        )
+        self.assertEqual(
+            engine.compute_tray_dot_state({"level": "CRITICAL", "avail_pct": 11.2}, {}, cfg),
+            {"color": "red", "blink": False, "reason": "Pressure Critical (11.2% free)"},
+        )
+        self.assertEqual(
+            engine.compute_tray_dot_state({"level": "CRITICAL", "avail_pct": 8.5}, {}, cfg)["blink"],
+            True,
+        )
+        self.assertEqual(
+            engine.compute_tray_dot_state({"level": "ELEVATED", "avail_pct": 22.0}, {"gameboost_active": True, "games": ["Sober"]}, cfg),
+            {"color": "purple", "blink": False, "reason": "GameBoost: Sober"},
+        )
+        shield_state = engine.compute_tray_dot_state(
+            {"level": "CRITICAL", "avail_pct": 6.0},
+            {"crash_shields": [{"epoch": 1000.0, "msg": "Shielded"}]},
+            cfg,
+            wall_now=1005.0,
+        )
+        self.assertEqual((shield_state["color"], shield_state["blink"]), ("yellow", True))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            with mock.patch.object(tray, "ICON_DIR", td_path):
+                icons = tray.ensure_dot_icons()
+            self.assertTrue(all(icons[k].is_file() for k in ("green", "yellow", "red", "purple", "dim", "off")))
+
+            cfg_file = td_path / "cfg.json"
+            st_file = td_path / "st.json"
+            engine._CFG_CACHE.clear()
+            engine._STATE_CACHE.clear()
+            with mock.patch.object(engine, "CONFIG_FILE", cfg_file), \
+                 mock.patch.object(engine, "CONFIG_DIR", td_path), \
+                 mock.patch.object(engine, "STATE_FILE", st_file), \
+                 mock.patch.object(engine, "STATE_DIR", td_path):
+                c1 = engine.load_config()
+                c1["poll_interval_seconds"] = 3.0
+                engine.save_config(c1)
+                self.assertEqual(engine.load_config()["poll_interval_seconds"], 3.0)
+                engine.save_state({"games_running": ["TestGame"]})
+                self.assertEqual(engine.load_state()["games_running"], ["TestGame"])
 
     def test_closing_stutter_guards_compositor_io_psi_and_appimage_discovery(self):
         with tempfile.TemporaryDirectory() as td:
