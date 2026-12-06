@@ -134,10 +134,10 @@ def detect_kernel_tuning_status() -> Dict[str, Any]:
     vfs_cp = int(read_sysctl("vm.vfs_cache_pressure", "100") or 100)
     dirty_bytes = int(read_sysctl("vm.dirty_bytes", "0") or 0)
     swap = read_swap_stats()
-    # Consider tuned when dirty_bytes capped, zram active, and swappiness <= 25 (when HDD swap present) or lz4 active
+    # Consider tuned when dirty_bytes allows clean multi-100M teardown writes, vfs cache is retained, and zram is active
     has_zram = any(d["is_zram"] for d in swap["devices"])
     swappiness_ok = swappiness <= 25 if swap["disk_swap_total_kb"] > 0 else swappiness >= 80
-    tuned = has_zram and swappiness_ok and dirty_bytes > 0 and vfs_cp >= 80
+    tuned = has_zram and swappiness_ok and dirty_bytes >= 134217728 and vfs_cp <= 75
     return {
         "tuned": tuned,
         "swappiness": swappiness,
@@ -150,7 +150,7 @@ def detect_kernel_tuning_status() -> Dict[str, Any]:
 
 
 def generate_universal_kernel_script(target_user: Optional[str] = None) -> str:
-    """Builds a distro-agnostic, crash-safe root setup script for sysctl/zram/limits/RAPL."""
+    """Builds a distro-agnostic, crash-safe root setup script for sysctl/zram/IO-scheduler/limits/RAPL."""
     raw_user = (target_user or os.environ.get("USER") or "root").strip()
     user = raw_user if all(c.isalnum() or c in "._-" for c in raw_user) else "root"
     return f"""#!/usr/bin/env bash
@@ -161,40 +161,40 @@ if [ "${{EUID:-$(id -u)}}" -ne 0 ]; then
   exit 1
 fi
 
-echo "[1/5] Applying macOS-style sysctl profile..."
+echo "[1/6] Applying low-stutter macOS-style sysctl profile..."
 HAS_DISK_SWAP=0
 if awk 'NR>1 && $1 !~ /^\\/dev\\/zram/' /proc/swaps | grep -q .; then
   HAS_DISK_SWAP=1
 fi
 
-# Keep swappiness low (15) when disk swap exists so active apps stay out of slow disk swap.
+# Keep swappiness very low (10) when disk swap exists so active apps stay out of slow disk swap.
 SWAPPINESS=120
 if [ "$HAS_DISK_SWAP" -eq 1 ]; then
-  SWAPPINESS=15
+  SWAPPINESS=10
 fi
 
 rm -f /etc/sysctl.d/90-ram-management-plus.conf
 cat >/etc/sysctl.d/99-zz-ram-management-plus.conf <<EOF
-# RAM MANAGEMENT++ universal Linux memory profile
+# RAM MANAGEMENT++ universal Linux memory & I/O latency profile
 vm.swappiness = $SWAPPINESS
 vm.page-cluster = 0
-vm.vfs_cache_pressure = 100
+vm.vfs_cache_pressure = 50
 vm.watermark_boost_factor = 0
-vm.watermark_scale_factor = 125
-vm.dirty_background_bytes = 16777216
-vm.dirty_bytes = 67108864
+vm.watermark_scale_factor = 150
+vm.dirty_background_bytes = 33554432
+vm.dirty_bytes = 268435456
 vm.max_map_count = 1048576
 fs.inotify.max_user_watches = 524288
 EOF
 
 for legacy in /etc/sysctl.d/99-zram-optimization.conf /etc/sysctl.d/99-swappiness.conf; do
   if [ -f "$legacy" ]; then
-    sed -i -E 's/^(vm\\.(swappiness|vfs_cache_pressure|dirty_ratio|dirty_background_ratio).*)/# \\1 (overridden by 99-zz-ram-management-plus.conf)/' "$legacy" || true
+    sed -i -E 's/^(vm\\.(swappiness|vfs_cache_pressure|dirty_ratio|dirty_background_ratio|dirty_bytes|dirty_background_bytes).*)/# \\1 (overridden by 99-zz-ram-management-plus.conf)/' "$legacy" || true
   fi
 done
 sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-zz-ram-management-plus.conf >/dev/null || true
 
-echo "[2/5] Writing LZ4 zram configuration (crash-safe: never restarts active zram)..."
+echo "[2/6] Writing LZ4 zram configuration (crash-safe: never restarts active zram)..."
 NEEDS_REBOOT=0
 if [ -f /etc/default/zramswap ]; then
   cat >/etc/default/zramswap <<'EOF'
@@ -258,15 +258,19 @@ EOS
   fi
 fi
 
-echo "[3/5] Setting disk swap priority to emergency-only (pri=0)..."
+echo "[3/6] Setting disk swap to emergency-only (pri=0) & draining leaked HDD pages if safe..."
 if [ -f /etc/fstab ] && grep -q '^/swapfile ' /etc/fstab; then
   sed -i 's|^/swapfile .*|/swapfile none swap sw,pri=0 0 0|' /etc/fstab
 fi
-if awk '$1=="/swapfile" && $4==0 && $5!=0 {{found=1}} END {{exit !found}}' /proc/swaps; then
+SWAP_USED_KB=$(awk '$1=="/swapfile"{{print $4}}' /proc/swaps || echo 0)
+RECLAIMABLE_KB=$(awk '/^(MemFree|Cached):/{{sum+=$2}} END{{print sum+0}}' /proc/meminfo)
+if [ "${{SWAP_USED_KB:-0}}" -gt 0 ] && [ "$RECLAIMABLE_KB" -gt $((SWAP_USED_KB + 524288)) ]; then
+  swapoff /swapfile && swapon -p 0 /swapfile || true
+elif awk '$1=="/swapfile" && $4==0 && $5!=0 {{found=1}} END {{exit !found}}' /proc/swaps; then
   swapoff /swapfile && swapon -p 0 /swapfile || true
 fi
 
-echo "[4/5] Granting user process priority & cgroup2 CPU/IO/memory delegation (nice -10)..."
+echo "[4/6] Granting user process priority & cgroup2 CPU/IO/memory delegation (nice -10)..."
 mkdir -p /etc/security/limits.d /etc/systemd/system/user@.service.d
 cat >/etc/security/limits.d/90-ram-management-plus.conf <<EOF
 {user} - nice -10
@@ -280,7 +284,27 @@ LimitNOFILE=65536
 EOF
 systemctl daemon-reload || true
 
-echo "[5/5] Raising Dell AC unthrottle power cap (if present)..."
+echo "[5/6] Tuning block I/O scheduler (BFQ + 1 MiB readahead on HDD) to stop close/launch stalls..."
+modprobe bfq 2>/dev/null || true
+mkdir -p /etc/udev/rules.d
+cat >/etc/udev/rules.d/60-ramplus-io-scheduler.rules <<'EOF'
+# RAM MANAGEMENT++: interactive BFQ scheduler + sequential readahead on rotational HDDs
+ACTION=="add|change", KERNEL=="sd[a-z]|hd[a-z]", ATTR{{queue/rotational}}=="1", ATTR{{queue/scheduler}}="bfq", ATTR{{queue/read_ahead_kb}}="1024", ATTR{{queue/nr_requests}}="256"
+ACTION=="add|change", KERNEL=="sd[a-z]|nvme[0-9]*", ATTR{{queue/rotational}}=="0", ATTR{{queue/read_ahead_kb}}="256"
+EOF
+for q in /sys/block/*/queue; do
+  dev=$(basename "$(dirname "$q")")
+  case "$dev" in zram*|loop*|ram*|sr*) continue ;; esac
+  if [ "$(cat "$q/rotational" 2>/dev/null || echo 0)" = "1" ]; then
+    echo bfq >"$q/scheduler" 2>/dev/null || true
+    echo 1024 >"$q/read_ahead_kb" 2>/dev/null || true
+    echo 256 >"$q/nr_requests" 2>/dev/null || true
+  else
+    echo 256 >"$q/read_ahead_kb" 2>/dev/null || true
+  fi
+done
+
+echo "[6/6] Raising Dell AC unthrottle power cap (if present)..."
 if [ -f /usr/local/bin/dell-ac-unthrottle.py ]; then
   sed -i 's/safe_temp() >= 88\\.0/safe_temp() >= 85.0/g' /usr/local/bin/dell-ac-unthrottle.py
   sed -i 's/15000000/20000000/g' /usr/local/bin/dell-ac-unthrottle.py

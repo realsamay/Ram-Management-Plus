@@ -8,15 +8,15 @@
 
 ## Features
 
-- **In-RAM `lz4` Memory Compression (`zram`) & Smart VM Tuning:** Compresses cold background pages in RAM before touching slow disk swap (`vm.swappiness=15` alongside disk swap or `120` zram-only; `vm.page-cluster=0`, `vm.watermark_scale_factor=125`, `vm.dirty_bytes=64 MiB`). Never restarts already-mounted `/dev/zram` live to prevent kernel lockups.
+- **In-RAM `lz4` Memory Compression (`zram`), Fast Writeback & HDD BFQ Tuning:** Compresses cold background pages in RAM before touching slow disk swap (`vm.swappiness=10` alongside disk swap or `120` zram-only; `vm.vfs_cache_pressure=50` so binaries & dentries stay hot; `vm.dirty_bytes=256 MiB` to prevent teardown `D`-state hangs; `bfq` I/O scheduler + `1 MiB` readahead on rotational HDDs via persistent udev rule). Never restarts already-mounted `/dev/zram` live to prevent kernel lockups.
 - **Auto Crash Prevention Shield (Zero Tab Killing):**
   - **Non-Destructive Hang Recovery:** Detects and resumes unintentionally stalled (`T`-state) processes via `SIGCONT` without ever sending `SIGTERM` to browser renderers (eliminating `Aw, Snap!` / `RESULT_CODE_HUNG` tab wipes while multitasking).
-  - **Zram-Safe Headroom Guard:** Gently reclaims background cold memory into `zram` strictly below `74%` zram fullness so background browser tabs never spill onto slow HDD/SDD swapfiles.
-  - **System Limit Hardening (`install-kernel`):** Raises `vm.max_map_count=1048576`, `fs.inotify.max_user_watches=524288`, `nofile=65536`, and `Delegate=cpu cpuset io memory pids` + `LimitNICE=-10`.
-- **macOS-Style Focus-Aware QoS (No App Freezes / No "Not Responding"):**
+  - **IO-Safe Zram Headroom & Compositor Guard:** Gently reclaims background cold memory into `zram` strictly below `72%` zram fullness and skips reclaim whenever disk `io` PSI stalls (`>= 12%`) or a heavy app is closing; locks `128 MiB` `memory.low` + `cpu.weight=450` + high I/O priority on the desktop compositor (`cinnamon`, `gnome-shell`, `kwin`, `Xorg`) so closing multi-GB apps stays stutter-free.
+  - **System Limit Hardening (`install-kernel`):** Raises `vm.max_map_count=1048576`, `fs.inotify.max_user_watches=524288`, `nofile=65536`, and `Delegate=cpu cpuset io memory pids` + `LimitNICE=-10`, and safely drains leaked disk swap pages back into RAM/zram when headroom allows.
+- **macOS-Style Focus-Aware QoS & Instant Close Teardown:**
   - Event-driven `xprop -spy` listener reacts to window focus changes in ~1–2 ms without external `SIGSTOP` freezes that break Chromium/Electron IPC.
-  - Sets `cgroup2` `memory.low` (`256 MiB` focused app / `384 MiB` focused game) and `cpu.weight` (`400` foreground vs `50` background) plus transition-cached Best-Effort `ionice` (`-c 2 -n 1` foreground vs `-c 2 -n 6` background, avoiding `Idle` starvation so browsers stay responsive).
-- **Predictive App Pre-Warming:** Learns app switch transitions in `habits.json` and warms frequently/next-used binaries into the Linux Page Cache via non-blocking `POSIX_FADV_WILLNEED`.
+  - Sets `cgroup2` `memory.low` (`256 MiB` focused app / `384 MiB` focused game) and `cpu.weight` (`400` foreground vs `50` background) plus transition-cached Best-Effort `ionice` (`-c 2 -n 1` foreground vs `-c 2 -n 6` background). Automatically grants exiting/shrinking heavy apps an 8s teardown boost + pauses reclaim so large apps close quickly without freezing the desktop.
+- **Launch Turbo & Full AppImage/Flatpak Pre-Warming:** Scans new process spawns every 200 ms to immediately boost launch I/O and stream sequential `POSIX_FADV_WILLNEED` readahead across real host binaries, Flatpak Chromium blobs (`.pak`, `.bin`, `.so`), and all `~/Applications/*.AppImage` apps in the background.
 - **Auto GameBoost With Instant Minimize Yield:** Automatically detects Roblox (`Sober`), Steam, Minecraft, Lutris/Heroic, and Vinegar when their window is focused; immediately yields game priority, restores desktop animations/power profile, and promotes the browser to foreground the moment you minimize or Alt-Tab away.
 
 ---

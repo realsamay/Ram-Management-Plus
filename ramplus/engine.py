@@ -44,12 +44,20 @@ APP_BINARY_PATHS: Dict[str, Tuple[Path, ...]] = {
     "Brave": (
         Path("/opt/brave.com/brave/brave"),
         Path("/var/lib/flatpak/app/com.brave.Browser/current/active/files/brave/brave"),
+        Path("/var/lib/flatpak/app/com.brave.Browser/current/active/files/brave/resources.pak"),
+        Path("/var/lib/flatpak/app/com.brave.Browser/current/active/files/brave/v8_context_snapshot.bin"),
+        Path("/var/lib/flatpak/app/com.brave.Browser/current/active/files/brave/icudtl.dat"),
+        Path("/var/lib/flatpak/app/com.brave.Browser/current/active/files/brave/libffmpeg.so"),
     ),
     "Firefox": (Path("/usr/bin/firefox"),),
     "VS Code": (Path("/usr/share/code/code"),),
     "Chromium": (Path("/usr/bin/chromium"),),
     "Helium": (Path("/usr/bin/helium"),),
 }
+
+COMPOSITOR_COMMS = frozenset({
+    "cinnamon", "gnome-shell", "kwin_x11", "kwin_wayland", "xfwm4", "mutter", "marco", "openbox", "Xorg", "Xwayland", "plank",
+})
 
 SOBER_CONFIG_FILE = HOME / ".var" / "app" / "org.vinegarhq.Sober" / "config" / "sober" / "config.json"
 SOBER_XML_FILE = HOME / ".var" / "app" / "org.vinegarhq.Sober" / "data" / "sober" / "appData" / "GlobalBasicSettings_13.xml"
@@ -450,58 +458,115 @@ def send_notice(cfg: Dict[str, Any], title: str, body: str) -> None:
         pass
 
 
-def prewarm_app_binaries(
-    max_total_mb: int = 160,
-    preferred_labels: Optional[List[str]] = None,
-    warmed_out: Optional[List[str]] = None,
-    extra_paths: Optional[Dict[str, str]] = None,
-) -> int:
-    """Issues non-blocking POSIX_FADV_WILLNEED readahead on heavy app binaries ordered by habit."""
-    if not hasattr(os, "posix_fadvise"):
-        return 0
+_WARMED_CACHE_TS: Dict[Path, float] = {}
 
-    candidates: List[Tuple[str, Path]] = []
-    seen_labels: Set[str] = set()
+
+def _match_host_label_for_appimage(path: Path, cfg: Optional[Dict[str, Any]] = None) -> str:
+    stem_low = path.stem.lower()
+    if cfg:
+        for rule in cfg.get("managed_apps", []):
+            lbl = rule.get("label", "")
+            first = lbl.lower().split()[0] if lbl else ""
+            if (len(first) >= 4 and first in stem_low) or any(t.lower() in stem_low for t in rule.get("comm_prefixes", [])):
+                return lbl
+    raw = re.split(r"[-_][0-9]|[-_]linux", path.stem, maxsplit=1)[0]
+    return raw.strip("-_") or path.stem
+
+
+def discover_app_asset_paths(
+    extra_paths: Optional[Dict[str, str]] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, List[Path]]:
+    """Collects non-ephemeral host binaries, shared Chromium blobs, and ~/Applications/*.AppImage paths."""
     all_map: Dict[str, List[Path]] = {lbl: list(paths) for lbl, paths in APP_BINARY_PATHS.items()}
     for lbl, exe_str in (extra_paths or {}).items():
-        all_map.setdefault(lbl, []).append(Path(exe_str))
-
-    for lbl in (preferred_labels or []):
-        paths = all_map.get(lbl, [])
-        match_p = next((p for p in paths if p.is_file()), None)
-        if match_p is not None and lbl not in seen_labels:
-            candidates.append((lbl, match_p))
-            seen_labels.add(lbl)
-    for lbl, paths in all_map.items():
-        if lbl not in seen_labels:
-            match_p = next((p for p in paths if p.is_file()), None)
-            if match_p is not None:
-                candidates.append((lbl, match_p))
-                seen_labels.add(lbl)
+        if not exe_str or exe_str.startswith("/tmp/.mount_") or exe_str.startswith("/app/"):
+            continue
+        p = Path(exe_str)
+        if p not in all_map.setdefault(lbl, []):
+            all_map[lbl].append(p)
 
     apps_dir = HOME / "Applications"
     if apps_dir.is_dir():
-        for appimg in sorted(apps_dir.glob("*.AppImage"))[:3]:
-            candidates.append((appimg.stem.split("-")[0].title(), appimg))
+        for appimg in sorted(apps_dir.glob("*.AppImage")):
+            lbl = _match_host_label_for_appimage(appimg, cfg)
+            if appimg not in all_map.setdefault(lbl, []):
+                all_map[lbl].append(appimg)
 
-    hinted_mb = 0
-    for lbl, path in candidates:
-        if hinted_mb >= max_total_mb or not path.is_file():
+    for fp_root in (Path("/var/lib/flatpak/app"), HOME / ".local/share/flatpak/app"):
+        if not fp_root.is_dir():
             continue
-        try:
-            sz = min(path.stat().st_size, (max_total_mb - hinted_mb) * 1024 * 1024)
-            if sz <= 0:
+        for app_dir in sorted(fp_root.iterdir()):
+            files_dir = app_dir / "current" / "active" / "files"
+            if not files_dir.is_dir():
                 continue
-            fd = os.open(path, os.O_RDONLY)
-            try:
-                os.posix_fadvise(fd, 0, sz, os.POSIX_FADV_WILLNEED)
-                hinted_mb += max(1, sz // (1024 * 1024))
-                if warmed_out is not None:
+            app_id_low = app_dir.name.lower()
+            lbl = app_dir.name.rsplit(".", 1)[-1]
+            if cfg:
+                for rule in cfg.get("managed_apps", []):
+                    if any(tok.lower() in app_id_low for tok in rule.get("cmdline_any", [])) or rule["label"].lower().replace(" ", "") in app_id_low.replace(".", ""):
+                        lbl = rule["label"]
+                        break
+            bin_dir = files_dir / "bin"
+            if bin_dir.is_dir():
+                for cand in sorted(bin_dir.iterdir()):
+                    if cand.is_file() and cand not in all_map.setdefault(lbl, []):
+                        all_map[lbl].append(cand)
+                        break
+    return all_map
+
+
+def prewarm_app_binaries(
+    max_total_mb: int = 240,
+    preferred_labels: Optional[List[str]] = None,
+    warmed_out: Optional[List[str]] = None,
+    extra_paths: Optional[Dict[str, str]] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    force: bool = False,
+    should_abort: Optional[Any] = None,
+) -> int:
+    """Issues non-blocking sequential POSIX_FADV_WILLNEED readahead on heavy binaries, AppImages & assets."""
+    if not hasattr(os, "posix_fadvise"):
+        return 0
+
+    all_map = discover_app_asset_paths(extra_paths=extra_paths, cfg=cfg)
+    ordered_labels: List[str] = []
+    seen_labels: Set[str] = set()
+    for lbl in list(preferred_labels or []) + list(all_map.keys()):
+        if lbl in all_map and lbl not in seen_labels:
+            ordered_labels.append(lbl)
+            seen_labels.add(lbl)
+
+    now = time.monotonic()
+    hinted_mb = 0
+    per_file_cap_bytes = 96 * 1024 * 1024
+    for lbl in ordered_labels:
+        if hinted_mb >= max_total_mb or (should_abort and should_abort()):
+            break
+        for path in all_map[lbl]:
+            if hinted_mb >= max_total_mb or (should_abort and should_abort()):
+                break
+            if not path.is_file():
+                continue
+            if not force and (now - _WARMED_CACHE_TS.get(path, 0.0)) < 120.0:
+                if warmed_out is not None and lbl not in warmed_out:
                     warmed_out.append(lbl)
-            finally:
-                os.close(fd)
-        except OSError:
-            continue
+                continue
+            try:
+                sz = min(path.stat().st_size, per_file_cap_bytes, (max_total_mb - hinted_mb) * 1024 * 1024)
+                if sz <= 0:
+                    continue
+                fd = os.open(path, os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, sz, os.POSIX_FADV_WILLNEED)
+                    _WARMED_CACHE_TS[path] = now
+                    hinted_mb += max(1, sz // (1024 * 1024))
+                    if warmed_out is not None and lbl not in warmed_out:
+                        warmed_out.append(lbl)
+                finally:
+                    os.close(fd)
+            except OSError:
+                continue
     return hinted_mb
 
 
@@ -525,6 +590,11 @@ class HabitTracker:
                 for key in default:
                     if isinstance(raw.get(key), dict):
                         default[key] = raw[key]
+                # Drop stale ephemeral FUSE paths saved by earlier versions
+                default["exe_paths"] = {
+                    k: v for k, v in default["exe_paths"].items()
+                    if isinstance(v, str) and not v.startswith("/tmp/.mount_") and not v.startswith("/app/")
+                }
         except Exception:
             pass
         return default
@@ -554,12 +624,18 @@ class HabitTracker:
         self._dirty = True
 
     def record_exe(self, label: str, pid: int) -> None:
-        if label in self.data["exe_paths"] or not label:
+        if not label:
+            return
+        cur = self.data["exe_paths"].get(label, "")
+        if cur and not cur.startswith("/tmp/.mount_") and not cur.startswith("/app/"):
             return
         try:
             exe = Path(f"/proc/{pid}/exe").resolve()
+            s = str(exe)
+            if s.startswith("/tmp/.mount_") or s.startswith("/app/"):
+                return
             if exe.is_file() and exe.stat().st_size >= 1024 * 1024:
-                self.data["exe_paths"][label] = str(exe)
+                self.data["exe_paths"][label] = s
                 self._dirty = True
         except OSError:
             pass
@@ -658,11 +734,15 @@ def focus_ram_and_reclaim(
     zram_used_pct: float = 0.0,
     game_active: bool = False,
     crash_prevent: bool = False,
+    io_psi_some10: float = 0.0,
+    pause_reclaim: bool = False,
+    compositor_pids: Optional[Set[int]] = None,
 ) -> int:
-    """Applies macOS-style cgroup2 QoS and gentle zram-bounded reclaim without spilling to slow disk swap."""
+    """Applies macOS-style cgroup2 QoS, compositor protection, and IO-aware zram reclaim without stutters."""
     fg_cgs = {cg for pid in focused_pids if (cg := _proc_cgroup_dir(pid)) is not None}
+    comp_cgs = {cg for pid in (compositor_pids or set()) if (cg := _proc_cgroup_dir(pid)) is not None}
     guard_cgs = {cg for pid in (guard_pids or set()) if (cg := _proc_cgroup_dir(pid)) is not None}
-    bg_cgs = {cg for pid in bg_pids if (cg := _proc_cgroup_dir(pid)) is not None} - (fg_cgs | guard_cgs)
+    bg_cgs = {cg for pid in bg_pids if (cg := _proc_cgroup_dir(pid)) is not None} - (fg_cgs | comp_cgs | guard_cgs)
 
     fg_mem_low = "402653184" if game_active else "268435456"
     for cg in fg_cgs:
@@ -674,11 +754,35 @@ def focus_ram_and_reclaim(
                 except OSError:
                     pass
 
+    # Keep the desktop compositor responsive and out of slow swap so closing giant apps never freezes input.
+    for cg in comp_cgs - fg_cgs:
+        for fname, val in (("cpu.weight", "450"), ("memory.low", "134217728")):
+            f = cg / fname
+            if f.exists():
+                try:
+                    f.write_text(val, encoding="utf-8")
+                except OSError:
+                    pass
+
+    # Protected/audio/closing apps stay snappy during shutdown or playback.
+    for cg in guard_cgs - fg_cgs - comp_cgs:
+        cw = cg / "cpu.weight"
+        if cw.exists():
+            try:
+                cw.write_text("200", encoding="utf-8")
+            except OSError:
+                pass
+
     reclaimed_cgs = 0
-    # Never compress past 74% zram so the kernel does not push background browser pages onto slow HDD swap.
-    zram_limit = 74.0
-    can_reclaim_to_zram = pressure_level in ("ELEVATED", "CRITICAL") and zram_used_pct < zram_limit
-    chunk = "4M" if zram_used_pct >= 62.0 else "8M"
+    # Never reclaim when zram >= 72%, HDD I/O is stalling (io_psi >= 12), or an app is actively closing.
+    zram_limit = 72.0
+    can_reclaim_to_zram = (
+        not pause_reclaim
+        and io_psi_some10 < 12.0
+        and pressure_level in ("ELEVATED", "CRITICAL")
+        and zram_used_pct < zram_limit
+    )
+    chunk = "4M" if zram_used_pct >= 60.0 else "8M"
     cooldown = 10.0 if (crash_prevent and pressure_level == "CRITICAL") else 14.0
     psi_cap = 6.0 if (crash_prevent and pressure_level == "CRITICAL") else 4.0
     now = time.monotonic()
@@ -1218,9 +1322,47 @@ class RamPlusDaemon:
         self._last_synced_profile: Optional[str] = None
         self._boosted_once_pids: Set[int] = set()
         self._io_tier: Dict[int, str] = {}
+        self._launch_boost_until: Dict[str, float] = {}
+        self._closing_until: Dict[str, float] = {}
+        self._prev_label_rss: Dict[str, int] = {}
+        self._prev_label_counts: Dict[str, int] = {}
+        self._reclaim_pause_until: float = 0.0
+        self._prewarm_thread: Optional[threading.Thread] = None
+        self._prewarm_abort: bool = False
         self._clk_tck = float(os.sysconf("SC_CLK_TCK"))
         self.habits = HabitTracker()
         self._focus_watcher = _FocusWatcher()
+
+    def _start_async_prewarm(
+        self,
+        preferred_labels: List[str],
+        cfg: Dict[str, Any],
+        force: bool = False,
+        max_total_mb: int = 240,
+    ) -> None:
+        if self._prewarm_thread and self._prewarm_thread.is_alive():
+            return
+        self._prewarm_abort = False
+        extra = dict(self.habits.data.get("exe_paths", {}))
+
+        def _worker() -> None:
+            warmed: List[str] = []
+            prewarm_app_binaries(
+                max_total_mb=max_total_mb,
+                preferred_labels=preferred_labels,
+                warmed_out=warmed,
+                extra_paths=extra,
+                cfg=cfg,
+                force=force,
+                should_abort=lambda: self._prewarm_abort or not self.running,
+            )
+            if warmed:
+                st = load_state()
+                st["prewarmed_apps"] = warmed
+                save_state(st)
+
+        self._prewarm_thread = threading.Thread(target=_worker, daemon=True)
+        self._prewarm_thread.start()
 
     def _compute_app_cpu_pct(self, procs: List[Dict[str, Any]], now: float) -> Dict[int, float]:
         pct_map: Dict[int, float] = {}
@@ -1281,20 +1423,40 @@ class RamPlusDaemon:
         procs_by_pid: Optional[Dict[int, Dict[str, Any]]],
         state: Dict[str, Any],
         cfg: Dict[str, Any],
+        now: Optional[float] = None,
     ) -> None:
         frozen_labels = {x.get("label") for x in state.get("frozen", []) if x.get("label")}
         wall_now = time.time()
+        mono_now = time.monotonic() if now is None else now
+        launched_labels: List[str] = []
+        boost_pids: List[int] = []
         for new_pid in new_pids:
             pinfo = procs_by_pid.get(new_pid) if procs_by_pid is not None else get_proc_info(new_pid)
-            if not pinfo:
+            if not pinfo or pinfo.get("comm") in SHELL_WRAPPER_COMMS:
                 continue
             label = match_app_label(pinfo, cfg)
+            cmd = pinfo.get("cmdline") or ""
+            is_appimage = ".AppImage" in cmd or "/tmp/.mount_" in cmd
             if label:
                 self._label_last_active[label] = wall_now
-                boost_game_processes([new_pid], 0)
+                self._launch_boost_until[label] = mono_now + 6.0
+                launched_labels.append(label)
+                boost_pids.append(new_pid)
+                self._io_tier[new_pid] = "fg"
                 if label in frozen_labels:
                     self._wake_label_with_habits(label, state, cfg, "Launcher-Woke")
                     frozen_labels.discard(label)
+            elif is_appimage:
+                boost_pids.append(new_pid)
+                self._io_tier[new_pid] = "fg"
+                for tok in cmd.split():
+                    if tok.endswith(".AppImage"):
+                        launched_labels.append(_match_host_label_for_appimage(Path(tok), cfg))
+                        break
+        if boost_pids:
+            set_io_class(boost_pids, background=False)
+        if launched_labels and cfg.get("prewarm_apps_enabled", True):
+            self._start_async_prewarm(launched_labels, cfg, force=False, max_total_mb=160)
 
     def _focus_wake_pass(
         self,
@@ -1344,7 +1506,6 @@ class RamPlusDaemon:
         last_prewarm = 0.0
         crisis_streak = 0
         last_relief_ts = 0.0
-        known_heavy_pids: Set[int] = set()
         prev_fast_pids: Set[int] = set()
         last_wid: Optional[str] = None
         last_win_info: Dict[str, Any] = {}
@@ -1369,16 +1530,16 @@ class RamPlusDaemon:
                 last_wid = wid
             focused_label = match_window_label(last_win_info, cfg, cached_procs_by_pid or None)
 
-            if state.get("frozen"):
-                try:
-                    cur_pid_nums = {int(e.name) for e in os.scandir("/proc") if e.name.isdigit()}
-                except OSError:
-                    cur_pid_nums = set()
-                if prev_fast_pids:
-                    new_pids = cur_pid_nums - prev_fast_pids
-                    if new_pids:
-                        self._wake_new_launchers(new_pids, None, state, cfg)
-                prev_fast_pids = cur_pid_nums
+            # Always track newly spawned processes every ~200ms for instant launch turbo + asset readahead
+            try:
+                cur_pid_nums = {int(e.name) for e in os.scandir("/proc") if e.name.isdigit()}
+            except OSError:
+                cur_pid_nums = set()
+            if prev_fast_pids:
+                new_pids = cur_pid_nums - prev_fast_pids
+                if new_pids:
+                    self._wake_new_launchers(new_pids, None, state, cfg, now)
+            prev_fast_pids = cur_pid_nums
             self._focus_wake_pass(focused_label, last_win_info.get("pid"), state, cfg)
 
             poll_sec = float(cfg.get("poll_interval_seconds", 2.0))
@@ -1411,24 +1572,32 @@ class RamPlusDaemon:
             game_names, game_pids = detect_running_games(procs, cfg)
             game_pid_set = set(game_pids)
 
-            # Habit-Ordered Smart Pre-Warm: keep frequently/next-used app binaries warm in Page Cache
-            if not game_pids and cfg.get("prewarm_apps_enabled", True) and pressure["avail_pct"] >= 35.0 and (now - last_prewarm) >= 240.0:
-                warmed: List[str] = []
-                prewarm_app_binaries(
-                    preferred_labels=self.habits.ordered_prewarm_labels(focused_label),
-                    warmed_out=warmed,
-                    extra_paths=self.habits.data.get("exe_paths"),
+            # Async IO-safe Smart Pre-Warm: populate Page Cache when RAM has >=18% headroom and disk I/O is quiet
+            if (
+                not game_pids
+                and cfg.get("prewarm_apps_enabled", True)
+                and pressure["avail_pct"] >= 18.0
+                and pressure.get("psi_io_some10", 0.0) < 12.0
+                and now >= self._reclaim_pause_until
+                and (now - last_prewarm) >= 90.0
+            ):
+                self._start_async_prewarm(
+                    self.habits.ordered_prewarm_labels(focused_label),
+                    cfg,
+                    force=False,
+                    max_total_mb=240,
                 )
-                state["prewarmed_apps"] = warmed
-                save_state(state)
                 last_prewarm = now
 
-            # Group managed app processes
+            # Group managed app processes + protect desktop compositor/WM so closing heavy apps never freezes UI
             grouped: Dict[str, List[Dict[str, Any]]] = {}
+            compositor_pids: Set[int] = set()
             audio_labels: Set[str] = set()
             busy_labels: Set[str] = set()
             idle_thresh = float(cfg.get("app_nap_active_cpu_pct", 8.0))
             for p in procs:
+                if p["comm"] in COMPOSITOR_COMMS:
+                    compositor_pids.add(p["pid"])
                 if p["pid"] in game_pid_set:
                     continue
                 label = match_app_label(p, cfg)
@@ -1439,6 +1608,31 @@ class RamPlusDaemon:
                     audio_labels.add(label)
                 if cpu_pcts.get(p["pid"], 0.0) >= idle_thresh:
                     busy_labels.add(label)
+
+            # Detect closing/shrinking heavy apps and grant immediate teardown priority + reclaim pause
+            cur_label_rss: Dict[str, int] = {
+                lbl: sum(p.get("rss_kb", 0) for p in plist) for lbl, plist in grouped.items()
+            }
+            cur_label_counts: Dict[str, int] = {lbl: len(plist) for lbl, plist in grouped.items()}
+            for lbl, prev_rss in self._prev_label_rss.items():
+                cur_rss = cur_label_rss.get(lbl, 0)
+                prev_cnt = self._prev_label_counts.get(lbl, 0)
+                cur_cnt = cur_label_counts.get(lbl, 0)
+                shrinking_heavy = prev_rss >= 102400 and (
+                    cur_rss == 0 or (prev_rss - cur_rss) >= 81920 or (prev_cnt >= 3 and cur_cnt <= prev_cnt * 0.7)
+                )
+                if shrinking_heavy:
+                    self._reclaim_pause_until = max(self._reclaim_pause_until, now + 6.0)
+                    if cur_rss > 0:
+                        self._closing_until[lbl] = max(self._closing_until.get(lbl, 0.0), now + 8.0)
+            self._prev_label_rss = cur_label_rss
+            self._prev_label_counts = cur_label_counts
+            self._closing_until = {lbl: ts for lbl, ts in self._closing_until.items() if ts > now}
+            self._launch_boost_until = {lbl: ts for lbl, ts in self._launch_boost_until.items() if ts > now}
+            closing_labels = set(self._closing_until)
+            launching_labels = set(self._launch_boost_until)
+            if closing_labels or game_pids:
+                self._prewarm_abort = True
 
             wall_now = time.time()
             for label in grouped:
@@ -1555,14 +1749,16 @@ class RamPlusDaemon:
                 if stale not in alive_pids:
                     self._io_tier.pop(stale, None)
 
-            # When the game is minimized, focused browser gets foreground priority and minimized game yields to background
+            # When the game is minimized, focused browser gets foreground priority; launching/closing apps stay boosted
             fg_pids = (
                 (game_pid_set if focused_is_game else set())
                 | {p["pid"] for p in grouped.get(focused_label, [])}
+                | {p["pid"] for lbl in launching_labels for p in grouped.get(lbl, [])}
             )
+            protected_or_closing = audio_labels | busy_labels | protected | closing_labels
             guard_pids = {
                 p["pid"]
-                for lbl in (audio_labels | busy_labels | protected)
+                for lbl in protected_or_closing
                 for p in grouped.get(lbl, [])
             }
             bg_pids = (
@@ -1571,11 +1767,17 @@ class RamPlusDaemon:
                 | {
                     p["pid"]
                     for lbl, plist in grouped.items()
-                    if lbl != focused_label and lbl not in audio_labels and lbl not in busy_labels and lbl not in protected
+                    if lbl != focused_label and lbl not in protected_or_closing and lbl not in launching_labels
                     for p in plist
                 }
             )
-            fg_boost_io = [pid for pid in fg_pids if self._io_tier.get(pid) != "fg"]
+            comp_boost_io = [pid for pid in compositor_pids if self._io_tier.get(pid) != "comp"]
+            if comp_boost_io:
+                set_io_class(comp_boost_io, background=False)
+                for pid in comp_boost_io:
+                    self._io_tier[pid] = "comp"
+            fg_plus_closing = fg_pids | {p["pid"] for lbl in closing_labels for p in grouped.get(lbl, [])}
+            fg_boost_io = [pid for pid in fg_plus_closing if self._io_tier.get(pid) != "fg" and pid not in compositor_pids]
             if fg_boost_io:
                 set_io_class(fg_boost_io, background=False)
                 for pid in fg_boost_io:
@@ -1583,10 +1785,10 @@ class RamPlusDaemon:
             bg_idle_io = [
                 p["pid"]
                 for lbl, plist in grouped.items()
-                if lbl != focused_label and lbl not in audio_labels and lbl not in busy_labels and lbl not in protected
+                if lbl != focused_label and lbl not in protected_or_closing and lbl not in launching_labels
                 and (wall_now - self._label_last_active.get(lbl, wall_now)) >= 10.0
                 for p in plist
-                if self._io_tier.get(p["pid"]) != "bg"
+                if self._io_tier.get(p["pid"]) != "bg" and p["pid"] not in compositor_pids
             ]
             if not focused_is_game:
                 bg_idle_io.extend(pid for pid in game_pid_set if self._io_tier.get(pid) != "bg")
@@ -1594,19 +1796,18 @@ class RamPlusDaemon:
                 set_io_class(bg_idle_io, background=True)
                 for pid in bg_idle_io:
                     self._io_tier[pid] = "bg"
-            if fg_pids or bg_pids:
-                # Pre-launch memory cushion when opening heavy apps/games under tight RAM
-                new_heavy = ({p["pid"] for p in procs if p["pid"] in fg_pids} - known_heavy_pids) if known_heavy_pids else set()
-                known_heavy_pids = alive_pids
-                eff_level = "CRITICAL" if (new_heavy and cfg.get("crash_prevent_enabled", True) and pressure["avail_pct"] < 20.0) else pressure["level"]
+            if fg_pids or bg_pids or compositor_pids:
                 focus_ram_and_reclaim(
                     fg_pids,
                     bg_pids,
-                    eff_level,
+                    pressure["level"],
                     guard_pids=guard_pids,
                     zram_used_pct=float(pressure.get("zram_used_pct", 0.0)),
                     game_active=bool(gb_active),
                     crash_prevent=bool(cfg.get("crash_prevent_enabled", True)),
+                    io_psi_some10=float(pressure.get("psi_io_some10", 0.0)),
+                    pause_reclaim=(now < self._reclaim_pause_until),
+                    compositor_pids=compositor_pids,
                 )
 
             crisis_streak, last_relief_ts, _ = auto_crash_prevent(

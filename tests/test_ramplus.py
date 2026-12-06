@@ -278,6 +278,9 @@ class RamManagementPlusTests(unittest.TestCase):
         script = kernel.generate_universal_kernel_script("tester")
         self.assertIn("ramplus-zram.service", script)
         self.assertIn("/usr/local/bin/ramplus-zram-setup", script)
+        self.assertIn("vm.vfs_cache_pressure = 50", script)
+        self.assertIn("vm.dirty_bytes = 268435456", script)
+        self.assertIn("60-ramplus-io-scheduler.rules", script)
         chk = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
         self.assertEqual(chk.returncode, 0, chk.stderr)
 
@@ -285,6 +288,51 @@ class RamManagementPlusTests(unittest.TestCase):
             with mock.patch("subprocess.check_output") as msub:
                 self.assertIsNone(engine.set_cinnamon_animations(False))
                 msub.assert_not_called()
+
+    def test_closing_stutter_guards_compositor_io_psi_and_appimage_discovery(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            apps_dir = td_path / "Applications"
+            apps_dir.mkdir()
+            for name in ("AppA-1.0.AppImage", "AppB-2.0.AppImage", "AppC-3.0.AppImage", "figcraft-0.7.0.AppImage", "helium-0.21.AppImage"):
+                (apps_dir / name).write_bytes(b"\x7fELF")
+
+            cfg = json.loads(json.dumps(engine.DEFAULT_CONFIG))
+            with mock.patch.object(engine, "HOME", td_path):
+                discovered = engine.discover_app_asset_paths(
+                    extra_paths={"FigCraft": "/tmp/.mount_fig123/usr/bin/figcraft"},
+                    cfg=cfg,
+                )
+            self.assertIn("FigCraft", discovered)
+            self.assertEqual(discovered["FigCraft"][0].name, "figcraft-0.7.0.AppImage")
+            self.assertIn("Helium", discovered)
+            self.assertIn("AppA", discovered)
+
+            cg_fg = td_path / "fg"
+            cg_comp = td_path / "comp"
+            cg_bg = td_path / "bg"
+            for cg in (cg_fg, cg_comp, cg_bg):
+                cg.mkdir()
+                (cg / "cpu.weight").write_text("100")
+                (cg / "memory.low").write_text("0")
+                (cg / "memory.reclaim").write_text("0")
+                (cg / "memory.pressure").write_text("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+
+            engine._RECLAIM_COOLDOWN_TS.clear()
+            cg_map = {1: cg_fg, 2: cg_comp, 3: cg_bg}
+            with mock.patch.object(engine, "_proc_cgroup_dir", side_effect=lambda pid: cg_map.get(pid)):
+                # High io PSI or active app-close pause must skip memory.reclaim while still shielding compositor
+                self.assertEqual(
+                    engine.focus_ram_and_reclaim({1}, {3}, "CRITICAL", zram_used_pct=40.0, io_psi_some10=22.0, compositor_pids={2}),
+                    0,
+                )
+                self.assertEqual(
+                    engine.focus_ram_and_reclaim({1}, {3}, "CRITICAL", zram_used_pct=40.0, pause_reclaim=True, compositor_pids={2}),
+                    0,
+                )
+                self.assertEqual((cg_comp / "cpu.weight").read_text(), "450")
+                self.assertEqual((cg_comp / "memory.low").read_text(), "134217728")
+                self.assertEqual((cg_bg / "memory.reclaim").read_text(), "0")
 
 
 if __name__ == "__main__":
