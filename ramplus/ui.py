@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import subprocess
 import threading
+import webbrowser
 from typing import Any, Callable, Dict, Tuple
 
 import gi
@@ -556,6 +558,20 @@ class RamPlusWindow(Gtk.Window):
         self.btn_bench.connect("clicked", self._on_run_benchmark)
         footer.pack_start(self.btn_bench, False, False, 0)
 
+        btn_update = Gtk.Button(label="Check Updates")
+        btn_update.set_image(_sym_icon("software-update-available-symbolic"))
+        btn_update.set_always_show_image(True)
+        btn_update.get_style_context().add_class("btn-sleek")
+        btn_update.connect("clicked", self._on_check_updates)
+        footer.pack_start(btn_update, False, False, 0)
+
+        btn_gh = Gtk.Button(label="GitHub Profile")
+        btn_gh.set_image(_sym_icon("emblem-web-symbolic"))
+        btn_gh.set_always_show_image(True)
+        btn_gh.get_style_context().add_class("btn-sleek")
+        btn_gh.connect("clicked", lambda *_: webbrowser.open("https://github.com/realsamay"))
+        footer.pack_start(btn_gh, False, False, 0)
+
         self.lbl_feedback = Gtk.Label(label="Standby", xalign=0)
         self.lbl_feedback.get_style_context().add_class("muted-sm")
         self.lbl_feedback.set_ellipsize(3)
@@ -902,6 +918,22 @@ class RamPlusWindow(Gtk.Window):
                 text = f"Benchmark failed: {exc}"
             GLib.idle_add(self._on_bench_done, text)
 
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_check_updates(self, _btn: Gtk.Button) -> None:
+        self.lbl_feedback.set_text("Checking & pulling latest update from GitHub...")
+        def worker() -> None:
+            try:
+                repo_dir = Path("/home/samayy/ram-management-plus")
+                res = subprocess.run(["git", "pull", "origin", "main"], cwd=repo_dir, capture_output=True, text=True, timeout=20)
+                if res.returncode == 0:
+                    sub = subprocess.run(["bash", "./install.sh"], cwd=repo_dir, capture_output=True, text=True, timeout=20)
+                    msg = "Updated & installed successfully! Restart app to apply." if sub.returncode == 0 else f"Pulled, but install script returned {sub.returncode}"
+                else:
+                    msg = f"Git pull failed: {res.stderr.strip()[:60]}"
+            except Exception as exc:
+                msg = f"Update error: {exc}"
+            GLib.idle_add(lambda: self.lbl_feedback.set_text(msg))
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_bench_done(self, text: str) -> bool:
