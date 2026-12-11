@@ -531,6 +531,12 @@ class RamPlusWindow(Gtk.Window):
             "Protects active audio streams and unlocks performance CPU/RAM during gaming",
             "auto_gameboost_enabled",
         )
+        self.sw_tray = self._add_glass_row(
+            glass_content,
+            "Status Bar Indicator Dot",
+            "Show or hide the live status dot in your system panel/tray",
+            "tray_enabled",
+        )
 
         # Sleek footer bar inside glass card
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)

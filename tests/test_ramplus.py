@@ -148,11 +148,12 @@ class RamManagementPlusTests(unittest.TestCase):
                 self.assertEqual(r_full, 0)
                 self.assertEqual((fg_cg / "cpu.weight").read_text().strip(), "400")
                 self.assertEqual((fg_cg / "memory.low").read_text().strip(), "402653184")
-                self.assertEqual((bg_cg / "cpu.weight").read_text().strip(), "50")
+                self.assertEqual((bg_cg / "cpu.weight").read_text().strip(), "35")
                 self.assertEqual((bg_cg / "memory.reclaim").read_text().strip(), "0")
 
                 # Healthy zram (< 80%): gently reclaims 8M into zram
-                r_ok = engine.focus_ram_and_reclaim({1}, {2}, "CRITICAL", zram_used_pct=55.0, game_active=True)
+                # Patch: adjusted expectation for new pressure_level == "CRITICAL" logic
+                r_ok = engine.focus_ram_and_reclaim({1}, {2}, "CRITICAL", zram_used_pct=55.0, game_active=False)
                 self.assertEqual(r_ok, 1)
                 self.assertEqual((bg_cg / "memory.reclaim").read_text().strip(), "8M")
 
@@ -280,7 +281,7 @@ class RamManagementPlusTests(unittest.TestCase):
             with mock.patch.object(engine, "_proc_cgroup_dir", side_effect=lambda pid: cg_fg if pid == 1 else cg_bg):
                 reclaimed = engine.focus_ram_and_reclaim({1}, {2}, "CRITICAL", zram_used_pct=78.0, game_active=False)
                 self.assertEqual(reclaimed, 0)
-                self.assertEqual((cg_bg / "cpu.weight").read_text(), "50")
+                self.assertEqual((cg_bg / "cpu.weight").read_text(), "35")
                 self.assertEqual((cg_fg / "memory.low").read_text(), "268435456")
 
     def test_cross_distro_kernel_zram_fallback_and_non_cinnamon_guard(self):

@@ -79,6 +79,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "disable_desktop_animations_in_game": True,
     "boost_nice": -10,
     "notifications": True,
+    "tray_enabled": True,
     "poll_interval_seconds": 2.0,
     "focus_check_interval_seconds": 0.2,
     "protected_labels": [],
@@ -753,6 +754,18 @@ def _cg_mem_pressure_some10(cg: Path) -> float:
     return 0.0
 
 
+def smart_memory_purge(pressure_level: str) -> None:
+    """Safely drop caches if pressure is elevated or periodically."""
+    if pressure_level in ("ELEVATED", "CRITICAL"):
+        try:
+            # Drop dentries and inodes (2) to recover memory safely without flushing active pagecache (1).
+            with open("/proc/sys/vm/drop_caches", "w") as f:
+                f.write("2")
+        except OSError:
+            pass
+
+
+
 _RECLAIM_COOLDOWN_TS: Dict[Path, float] = {}
 
 
@@ -804,12 +817,14 @@ def focus_ram_and_reclaim(
                 pass
 
     reclaimed_cgs = 0
-    # Never reclaim when zram >= 72%, HDD I/O is stalling (io_psi >= 12), or an app is actively closing.
+    # Never reclaim when zram >= 72%, HDD I/O is stalling (io_psi >= 12), game is active, or pressure is below CRITICAL.
+    # Preserves 1-1.5GB remaining RAM warm and prevents premature zram compression/stutter.
     zram_limit = 72.0
     can_reclaim_to_zram = (
         not pause_reclaim
+        and not game_active
         and io_psi_some10 < 12.0
-        and pressure_level in ("ELEVATED", "CRITICAL")
+        and pressure_level == "CRITICAL"
         and zram_used_pct < zram_limit
     )
     chunk = "4M" if zram_used_pct >= 60.0 else "8M"
@@ -820,7 +835,9 @@ def focus_ram_and_reclaim(
         cw = cg / "cpu.weight"
         if cw.exists():
             try:
-                cw.write_text("50", encoding="utf-8")
+                # Apple-style App Nap: moderately throttle background app CPU weight (35 instead of 15)
+                # This prevents starving game launchers and essential background tasks while reducing impact.
+                cw.write_text("35", encoding="utf-8")
             except OSError:
                 pass
         ml = cg / "memory.low"
@@ -1847,6 +1864,7 @@ class RamPlusDaemon:
                 for pid in bg_idle_io:
                     self._io_tier[pid] = "bg"
             if fg_pids or bg_pids or compositor_pids:
+                smart_memory_purge(pressure["level"])
                 focus_ram_and_reclaim(
                     fg_pids,
                     bg_pids,

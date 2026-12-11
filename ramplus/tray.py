@@ -146,6 +146,9 @@ class TrayDotApplet:
 
     def _refresh(self) -> bool:
         cfg = load_config()
+        if not cfg.get("tray_enabled", True):
+            self._apply_icon("off", tooltip="RAM MANAGEMENT++ (Tray Dot Disabled in UI)")
+            return True
         st = load_state()
         p = compute_pressure_snapshot()
         sv = session_savings(p, st)
