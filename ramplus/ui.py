@@ -6,6 +6,7 @@ import math
 import subprocess
 import threading
 import webbrowser
+from pathlib import Path
 from typing import Any, Callable, Dict, Tuple
 
 import gi
