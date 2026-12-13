@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+import os
 import subprocess
+import sys
 import threading
 import webbrowser
 from pathlib import Path
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import gi
 
@@ -154,6 +156,35 @@ button.btn-sleek {
 button.btn-sleek:hover {
     background-color: #3F3F46;
 }
+button.btn-info-mini {
+    background-image: none;
+    background-color: rgba(24, 24, 27, 0.10);
+    color: #18181B;
+    font-size: 10.5px;
+    font-weight: 700;
+    border: 1px solid rgba(24, 24, 27, 0.22);
+    border-radius: 999px;
+    padding: 0px 6px;
+    min-height: 18px;
+    min-width: 18px;
+}
+button.btn-info-mini:hover {
+    background-color: rgba(24, 24, 27, 0.20);
+}
+button.btn-about-top {
+    background-image: none;
+    background-color: #27272A;
+    color: #FAFAFA;
+    font-size: 11.5px;
+    font-weight: 600;
+    border: none;
+    border-radius: 999px;
+    padding: 5px 11px;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
+}
+button.btn-about-top:hover {
+    background-color: #3F3F46;
+}
 .profile-menu {
     background-image: none;
     background-color: rgba(59, 59, 59, 0.88);
@@ -219,8 +250,67 @@ dialog.ramplus-modal, dialog.ramplus-modal box {
 """
 
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+GITHUB_PROFILE_URL = "https://github.com/realsamay"
+GITHUB_REPO_URL = "https://github.com/realsamay/RAM-MANAGEMENT-PLUSS"
+
+
 def _sym_icon(name: str) -> Gtk.Image:
     return Gtk.Image.new_from_icon_name(name, Gtk.IconSize.MENU)
+
+
+def check_git_update_status(repo_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Fetches origin/main and either reports up-to-date commit state or pulls/reinstalls cleanly."""
+    rdir = repo_dir or _REPO_ROOT
+    if not (rdir / ".git").exists():
+        return {
+            "ok": False,
+            "updated": False,
+            "title": "Standalone install (no .git folder)",
+            "detail": f"Cannot auto-pull updates in: {rdir}",
+        }
+    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=rdir, capture_output=True, text=True, timeout=10)
+    cur_sha = head.stdout.strip() or "unknown"
+    fetch = subprocess.run(["git", "fetch", "origin", "main"], cwd=rdir, capture_output=True, text=True, timeout=20)
+    if fetch.returncode != 0:
+        err = (fetch.stderr or fetch.stdout).strip() or "Could not reach origin/main."
+        return {"ok": False, "updated": False, "title": f"Update check failed (HEAD {cur_sha})", "detail": err}
+
+    log_res = subprocess.run(
+        ["git", "log", "--oneline", "HEAD..origin/main"], cwd=rdir, capture_output=True, text=True, timeout=10
+    )
+    incoming = [ln.strip() for ln in log_res.stdout.splitlines() if ln.strip()]
+    if not incoming:
+        return {
+            "ok": True,
+            "updated": False,
+            "title": f"Up to date — v{__version__} ({cur_sha})",
+            "detail": "You are already running the latest commit on GitHub (main).",
+        }
+
+    pull = subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=rdir, capture_output=True, text=True, timeout=25)
+    if pull.returncode != 0:
+        err = (pull.stderr or pull.stdout).strip() or "Local modifications blocked fast-forward pull."
+        return {"ok": False, "updated": False, "title": f"{len(incoming)} update(s) ready, pull blocked", "detail": err}
+
+    sub = subprocess.run(["bash", "./install.sh"], cwd=rdir, capture_output=True, text=True, timeout=25)
+    new_sha = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"], cwd=rdir, capture_output=True, text=True, timeout=10
+    ).stdout.strip() or cur_sha
+    commits_txt = "\n".join(f"• {c}" for c in incoming[:6])
+    if sub.returncode != 0:
+        return {
+            "ok": False,
+            "updated": True,
+            "title": f"Pulled {cur_sha} → {new_sha} (install exit {sub.returncode})",
+            "detail": commits_txt,
+        }
+    return {
+        "ok": True,
+        "updated": True,
+        "title": f"Updated cleanly: {cur_sha} → {new_sha}",
+        "detail": f"Installed latest commits:\n{commits_txt}\n\nClick 'Restart App' to load changes.",
+    }
 
 
 def _rounded_rect(cr: Any, x: float, y: float, w: float, h: float, r: float) -> None:
@@ -455,6 +545,14 @@ class RamPlusWindow(Gtk.Window):
         self.btn_kernel.connect("clicked", self._on_apply_kernel)
         ctrl_right.pack_start(self.btn_kernel, False, False, 0)
 
+        btn_about = Gtk.Button(label="About")
+        btn_about.set_image(_sym_icon("help-about-symbolic"))
+        btn_about.set_always_show_image(True)
+        btn_about.get_style_context().add_class("btn-about-top")
+        btn_about.set_tooltip_text("App version, GitHub profile & Check for Updates")
+        btn_about.connect("clicked", self._on_open_about_modal)
+        ctrl_right.pack_start(btn_about, False, False, 0)
+
         self.sw_engine = FigmaPillSwitch(
             lambda _sw, val: self._set_cfg("engine_enabled", val),
             tooltip="Master Protection Switch (keeps running in background even if window closes)",
@@ -539,6 +637,7 @@ class RamPlusWindow(Gtk.Window):
             "Status Bar Indicator Dot",
             "Show or hide the live status dot in your system panel/tray",
             "tray_enabled",
+            has_info=True,
         )
 
         # Sleek footer bar inside glass card
@@ -558,20 +657,6 @@ class RamPlusWindow(Gtk.Window):
         self.btn_bench.get_style_context().add_class("btn-sleek")
         self.btn_bench.connect("clicked", self._on_run_benchmark)
         footer.pack_start(self.btn_bench, False, False, 0)
-
-        btn_update = Gtk.Button(label="Check Updates")
-        btn_update.set_image(_sym_icon("software-update-available-symbolic"))
-        btn_update.set_always_show_image(True)
-        btn_update.get_style_context().add_class("btn-sleek")
-        btn_update.connect("clicked", self._on_check_updates)
-        footer.pack_start(btn_update, False, False, 0)
-
-        btn_gh = Gtk.Button(label="GitHub Profile")
-        btn_gh.set_image(_sym_icon("emblem-web-symbolic"))
-        btn_gh.set_always_show_image(True)
-        btn_gh.get_style_context().add_class("btn-sleek")
-        btn_gh.connect("clicked", lambda *_: webbrowser.open("https://github.com/realsamay"))
-        footer.pack_start(btn_gh, False, False, 0)
 
         self.lbl_feedback = Gtk.Label(label="Standby", xalign=0)
         self.lbl_feedback.get_style_context().add_class("muted-sm")
@@ -630,14 +715,34 @@ class RamPlusWindow(Gtk.Window):
         box.pack_start(bar, False, False, 2)
         return box, val, sub, bar
 
-    def _add_glass_row(self, parent: Gtk.Box, title: str, subtitle: str, key: str) -> FigmaPillSwitch:
+    def _add_glass_row(self, parent: Gtk.Box, title: str, subtitle: str, key: str, has_info: bool = False) -> FigmaPillSwitch:
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        
+        t_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         t = Gtk.Label(label=title, xalign=0)
         t.get_style_context().add_class("row-title")
+        t_box.pack_start(t, False, False, 0)
+        
+        if has_info:
+            info_btn = Gtk.Button(label="i")
+            info_btn.get_style_context().add_class("btn-info-mini")
+            info_btn.set_valign(Gtk.Align.CENTER)
+            info_btn.set_tooltip_markup(
+                "<b>Status Bar Dot Guide</b> <i>(click for full modal)</i>\n"
+                "<span foreground='#17CB00'>●</span> <b>Green:</b> Normal RAM pressure (healthy)\n"
+                "<span foreground='#FF9F00'>●</span> <b>Yellow:</b> Moderate / Elevated pressure\n"
+                "<span foreground='#FF1D1D'>●</span> <b>Red:</b> Critical pressure\n"
+                "<span foreground='#FF9F00'>◎</span> <b>Blinking Yellow:</b> Crash Shield prevented hang/crash\n"
+                "<span foreground='#FF1D1D'>◎</span> <b>Blinking Red:</b> RAM overflowing (&lt;10% free / high swap)\n"
+                "<span foreground='#9333EA'>●</span> <b>Purple:</b> Game launched (GameBoost active)"
+            )
+            info_btn.connect("clicked", self._on_show_tray_legend)
+            t_box.pack_start(info_btn, False, False, 0)
+
         s = Gtk.Label(label=subtitle, xalign=0)
         s.get_style_context().add_class("row-sub")
-        txt.pack_start(t, False, False, 0)
+        txt.pack_start(t_box, False, False, 0)
         txt.pack_start(s, False, False, 0)
         row.pack_start(txt, True, True, 0)
 
@@ -645,6 +750,49 @@ class RamPlusWindow(Gtk.Window):
         row.pack_end(sw, False, False, 0)
         parent.pack_start(row, False, False, 0)
         return sw
+
+    def _on_show_tray_legend(self, _btn: Gtk.Button) -> None:
+        dlg = Gtk.Dialog(title="Status Dot Legend & States", transient_for=self, flags=Gtk.DialogFlags.MODAL)
+        dlg.get_style_context().add_class("ramplus-modal")
+        dlg.set_default_size(500, 340)
+        dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+        
+        content = dlg.get_content_area()
+        content.set_margin_start(16)
+        content.set_margin_end(16)
+        content.set_margin_top(16)
+        content.set_margin_bottom(16)
+        
+        lbl_title = Gtk.Label(xalign=0)
+        lbl_title.set_markup("<b>RAM MANAGEMENT++ Status Dot Legend</b>")
+        content.pack_start(lbl_title, False, False, 8)
+        
+        grid = Gtk.Grid()
+        grid.set_column_spacing(16)
+        grid.set_row_spacing(8)
+        
+        legend_data = [
+            ("🟢 Green Dot", "Normal RAM pressure, optimal free memory and performance."),
+            ("🟡 Yellow Dot", "Moderate / Elevated memory usage."),
+            ("🔴 Red Dot", "Critical RAM pressure or high disk swap usage."),
+            ("🟡 Blinking Yellow", "Crash Prevention Shield active (healing stalled processes)."),
+            ("🔴 Blinking Red", "RAM Overflowing (<10% free / severe memory pressure)."),
+            ("🟣 Purple Dot", "GameBoost active (game detected, priority optimized)."),
+            ("⚫ Gray / Off", "Optimizer engine paused (turning Status Dot OFF hides it from the panel)."),
+        ]
+        
+        for i, (col, desc) in enumerate(legend_data):
+            c_lbl = Gtk.Label(label=col, xalign=0)
+            c_lbl.get_style_context().add_class("row-title")
+            d_lbl = Gtk.Label(label=desc, xalign=0)
+            d_lbl.get_style_context().add_class("muted-sm")
+            grid.attach(c_lbl, 0, i, 1, 1)
+            grid.attach(d_lbl, 1, i, 1, 1)
+            
+        content.pack_start(grid, True, True, 8)
+        dlg.show_all()
+        dlg.run()
+        dlg.destroy()
 
     def _on_draw_backdrop(self, w: Gtk.Widget, cr: Any) -> bool:
         alloc = w.get_allocation()
@@ -734,6 +882,7 @@ class RamPlusWindow(Gtk.Window):
         self.sw_app_nap.set_active(bool(self.cfg.get("app_nap_enabled", True)))
         self.sw_prewarm.set_active(bool(self.cfg.get("prewarm_apps_enabled", True)))
         self.sw_autogb.set_active(bool(self.cfg.get("auto_gameboost_enabled", True)))
+        self.sw_tray.set_active(bool(self.cfg.get("tray_enabled", True)))
         prof_key = str(self.cfg.get("profile", "balanced"))
         self.lbl_profile_btn.set_text(self._profile_labels.get(prof_key, self._profile_labels["balanced"]))
         self._syncing = False
@@ -770,6 +919,12 @@ class RamPlusWindow(Gtk.Window):
         if key == "auto_gameboost_enabled":
             self.cfg["audio_safe_guard"] = True
         save_config(self.cfg)
+        if key == "tray_enabled" and state_val:
+            subprocess.Popen(
+                [sys.executable, str(_REPO_ROOT / "ramplus" / "cli.py"), "tray"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         if key == "engine_enabled":
             if not state_val:
                 deactivate_all(self.cfg)
@@ -921,21 +1076,122 @@ class RamPlusWindow(Gtk.Window):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_check_updates(self, _btn: Gtk.Button) -> None:
-        self.lbl_feedback.set_text("Checking & pulling latest update from GitHub...")
-        def worker() -> None:
+    def _on_open_about_modal(self, _btn: Gtk.Button) -> None:
+        dlg = Gtk.Dialog(title=f"About {APP_NAME}", transient_for=self, flags=Gtk.DialogFlags.MODAL)
+        dlg.get_style_context().add_class("ramplus-modal")
+        dlg.set_default_size(480, 320)
+        dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+
+        area = dlg.get_content_area()
+        area.set_spacing(10)
+        for edge in ("start", "end", "top", "bottom"):
+            getattr(area, f"set_margin_{edge}")(16)
+
+        cur_sha = ""
+        if (_REPO_ROOT / ".git").exists():
             try:
-                repo_dir = Path("/home/samayy/ram-management-plus")
-                res = subprocess.run(["git", "pull", "origin", "main"], cwd=repo_dir, capture_output=True, text=True, timeout=20)
-                if res.returncode == 0:
-                    sub = subprocess.run(["bash", "./install.sh"], cwd=repo_dir, capture_output=True, text=True, timeout=20)
-                    msg = "Updated & installed successfully! Restart app to apply." if sub.returncode == 0 else f"Pulled, but install script returned {sub.returncode}"
-                else:
-                    msg = f"Git pull failed: {res.stderr.strip()[:60]}"
-            except Exception as exc:
-                msg = f"Update error: {exc}"
-            GLib.idle_add(lambda: self.lbl_feedback.set_text(msg))
-        threading.Thread(target=worker, daemon=True).start()
+                cur_sha = subprocess.check_output(
+                    ["git", "rev-parse", "--short", "HEAD"], cwd=_REPO_ROOT, text=True, stderr=subprocess.DEVNULL, timeout=3
+                ).strip()
+            except Exception:
+                pass
+        sha_txt = f"  ({cur_sha})" if cur_sha else ""
+
+        hdr = Gtk.Label(xalign=0)
+        hdr.set_markup(f"<big><b>{APP_NAME}  v{__version__}{sha_txt}</b></big>")
+        area.pack_start(hdr, False, False, 0)
+
+        desc = Gtk.Label(
+            label="Automatic Linux memory optimizer with LZ4 zram, focus-aware cgroup2 QoS, anti-hang shield & GameBoost.",
+            xalign=0,
+        )
+        desc.set_line_wrap(True)
+        desc.get_style_context().add_class("row-sub")
+        area.pack_start(desc, False, False, 0)
+
+        links_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_prof = Gtk.Button(label="GitHub Profile (@realsamay)")
+        btn_prof.set_image(_sym_icon("emblem-web-symbolic"))
+        btn_prof.set_always_show_image(True)
+        btn_prof.get_style_context().add_class("btn-sleek")
+        btn_prof.connect("clicked", lambda *_: webbrowser.open(GITHUB_PROFILE_URL))
+        links_row.pack_start(btn_prof, False, False, 0)
+
+        btn_repo = Gtk.Button(label="Project Repository")
+        btn_repo.set_image(_sym_icon("folder-remote-symbolic"))
+        btn_repo.set_always_show_image(True)
+        btn_repo.get_style_context().add_class("btn-sleek")
+        btn_repo.connect("clicked", lambda *_: webbrowser.open(GITHUB_REPO_URL))
+        links_row.pack_start(btn_repo, False, False, 0)
+        area.pack_start(links_row, False, False, 4)
+
+        area.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 4)
+
+        upd_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        spinner = Gtk.Spinner()
+        upd_title = Gtk.Label(xalign=0)
+        upd_title.set_markup("<b>Software Updates</b>")
+        upd_title.set_line_wrap(True)
+        btn_chk = Gtk.Button(label="Check for Updates")
+        btn_chk.set_image(_sym_icon("software-update-available-symbolic"))
+        btn_chk.set_always_show_image(True)
+        btn_chk.get_style_context().add_class("btn-kernel")
+        btn_restart = Gtk.Button(label="Restart App")
+        btn_restart.get_style_context().add_class("btn-sleek")
+        btn_restart.set_no_show_all(True)
+
+        upd_box.pack_start(spinner, False, False, 0)
+        upd_box.pack_start(upd_title, True, True, 0)
+        upd_box.pack_end(btn_restart, False, False, 0)
+        upd_box.pack_end(btn_chk, False, False, 0)
+        area.pack_start(upd_box, False, False, 0)
+
+        upd_detail = Gtk.Label(
+            label="Click 'Check for Updates' to compare with origin/main cleanly without closing.",
+            xalign=0,
+        )
+        upd_detail.set_line_wrap(True)
+        upd_detail.set_selectable(True)
+        upd_detail.get_style_context().add_class("muted-sm")
+        area.pack_start(upd_detail, False, False, 2)
+
+        def _finish_check(res: Dict[str, Any]) -> bool:
+            spinner.stop()
+            btn_chk.set_sensitive(True)
+            btn_chk.set_label("Check for Updates")
+            color = "#166534" if res["ok"] else "#B91C1C"
+            upd_title.set_markup(f'<span foreground="{color}"><b>{GLib.markup_escape_text(res["title"])}</b></span>')
+            upd_detail.set_text(res["detail"])
+            if res.get("updated"):
+                btn_restart.show()
+            return False
+
+        def _run_check(_w: Gtk.Button) -> None:
+            btn_chk.set_sensitive(False)
+            btn_chk.set_label("Checking...")
+            spinner.start()
+            upd_title.set_markup("<b>Fetching origin/main from GitHub...</b>")
+            upd_detail.set_text("Checking remote commits and working tree status. Please wait...")
+
+            def worker() -> None:
+                try:
+                    res = check_git_update_status(_REPO_ROOT)
+                except Exception as exc:
+                    res = {"ok": False, "updated": False, "title": "Update check failed", "detail": str(exc)}
+                GLib.idle_add(_finish_check, res)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _do_restart(_w: Gtk.Button) -> None:
+            subprocess.Popen([sys.executable, str(_REPO_ROOT / "ramplus" / "cli.py"), "ui"])
+            dlg.destroy()
+            Gtk.main_quit()
+
+        btn_chk.connect("clicked", _run_check)
+        btn_restart.connect("clicked", _do_restart)
+        dlg.show_all()
+        dlg.run()
+        dlg.destroy()
 
     def _on_bench_done(self, text: str) -> bool:
         self._bench_running = False

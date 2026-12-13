@@ -60,6 +60,7 @@ class TrayDotApplet:
         self._blink = False
         self._blink_phase = True
         self._current_icon_key = ""
+        self._visible = True
         self._backend: str = ""
         self._handle = None
         self._cli_path = str(Path(__file__).resolve().parent / "cli.py")
@@ -131,6 +132,19 @@ class TrayDotApplet:
         self._handle = st_icon
         self._backend = "gtk"
 
+    def _set_visible(self, visible: bool) -> None:
+        if visible == self._visible:
+            return
+        self._visible = visible
+        if self._backend in ("xapp", "gtk"):
+            self._handle.set_visible(visible)
+        elif self._backend == "ayatana":
+            from gi.repository import AyatanaAppIndicator3 as AppInd
+
+            self._handle.set_status(
+                AppInd.IndicatorStatus.ACTIVE if visible else AppInd.IndicatorStatus.PASSIVE
+            )
+
     def _apply_icon(self, key: str, tooltip: Optional[str] = None) -> None:
         if key != self._current_icon_key:
             self._current_icon_key = key
@@ -147,8 +161,11 @@ class TrayDotApplet:
     def _refresh(self) -> bool:
         cfg = load_config()
         if not cfg.get("tray_enabled", True):
-            self._apply_icon("off", tooltip="RAM MANAGEMENT++ (Tray Dot Disabled in UI)")
+            self._blink = False
+            self._blink_phase = True
+            self._set_visible(False)
             return True
+        self._set_visible(True)
         st = load_state()
         p = compute_pressure_snapshot()
         sv = session_savings(p, st)

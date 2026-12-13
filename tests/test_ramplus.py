@@ -354,6 +354,51 @@ class RamManagementPlusTests(unittest.TestCase):
                 engine.save_state({"games_running": ["TestGame"]})
                 self.assertEqual(engine.load_state()["games_running"], ["TestGame"])
 
+    def test_tray_hides_when_disabled_and_about_update_status(self):
+        from ramplus import tray, ui
+
+        fake_handle = mock.Mock()
+        dummy = tray.TrayDotApplet.__new__(tray.TrayDotApplet)
+        dummy.icons = {"green": Path("g.svg"), "dim": Path("d.svg")}
+        dummy._color = "green"
+        dummy._blink = True
+        dummy._blink_phase = False
+        dummy._current_icon_key = ""
+        dummy._visible = True
+        dummy._backend = "xapp"
+        dummy._handle = fake_handle
+        dummy.item_toggle = mock.Mock()
+        dummy.item_status = mock.Mock()
+
+        with mock.patch.object(tray, "load_config", return_value={"tray_enabled": False, "engine_enabled": True}):
+            dummy._refresh()
+        fake_handle.set_visible.assert_called_once_with(False)
+        self.assertFalse(dummy._blink)
+
+        with mock.patch.object(tray, "load_config", return_value={"tray_enabled": True, "engine_enabled": True}), \
+             mock.patch.object(tray, "load_state", return_value={}), \
+             mock.patch.object(tray, "compute_pressure_snapshot", return_value={"level": "NORMAL", "avail_pct": 50.0, "avail_mb": 4000, "total_mb": 8000}), \
+             mock.patch.object(tray, "session_savings", return_value={"saved_pct": 10.0, "saved_mb": 500}):
+            dummy._refresh()
+        fake_handle.set_visible.assert_called_with(True)
+
+        with tempfile.TemporaryDirectory() as td:
+            non_git = Path(td)
+            res = ui.check_git_update_status(non_git)
+            self.assertFalse(res["ok"])
+            self.assertFalse(res["updated"])
+            self.assertIn("Standalone", res["title"])
+
+            (non_git / ".git").mkdir()
+            cp_sha = subprocess.CompletedProcess([], 0, stdout="abc1234\n", stderr="")
+            cp_fetch = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+            cp_log = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+            with mock.patch("subprocess.run", side_effect=[cp_sha, cp_fetch, cp_log]):
+                up = ui.check_git_update_status(non_git)
+            self.assertTrue(up["ok"])
+            self.assertFalse(up["updated"])
+            self.assertIn("Up to date", up["title"])
+
     def test_closing_stutter_guards_compositor_io_psi_and_appimage_discovery(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
