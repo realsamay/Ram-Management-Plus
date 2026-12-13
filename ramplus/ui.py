@@ -252,7 +252,7 @@ dialog.ramplus-modal, dialog.ramplus-modal box {
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 GITHUB_PROFILE_URL = "https://github.com/realsamay"
-GITHUB_REPO_URL = "https://github.com/realsamay/RAM-MANAGEMENT-PLUSS"
+GITHUB_REPO_URL = "https://github.com/realsamay/Ram-Management-Plus"
 
 
 def _sym_icon(name: str) -> Gtk.Image:
