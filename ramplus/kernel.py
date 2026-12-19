@@ -129,26 +129,41 @@ def read_swap_stats() -> Dict[str, Any]:
     }
 
 
-def detect_kernel_tuning_status() -> Dict[str, Any]:
+_KERNEL_STATUS_CACHE: Dict[str, Any] = {}
+
+
+def detect_kernel_tuning_status(swap: Optional[Dict[str, Any]] = None, max_age: float = 0.0) -> Dict[str, Any]:
+    import time
+
+    now = time.monotonic()
+    if max_age > 0.0 and _KERNEL_STATUS_CACHE.get("data") is not None and (now - _KERNEL_STATUS_CACHE.get("ts", 0.0)) < max_age:
+        return dict(_KERNEL_STATUS_CACHE["data"])
+
     swappiness = int(read_sysctl("vm.swappiness", "60") or 60)
     vfs_cp = int(read_sysctl("vm.vfs_cache_pressure", "100") or 100)
     dirty_bytes = int(read_sysctl("vm.dirty_bytes", "0") or 0)
-    swap = read_swap_stats()
+    swap = swap if swap is not None else read_swap_stats()
     mglru_path = Path("/sys/kernel/mm/lru_gen/min_ttl_ms")
     min_ttl_ms = int(mglru_path.read_text(encoding="utf-8").strip() or 0) if mglru_path.exists() else 1000
+    hwp_path = Path("/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost")
+    hwp_boost = int(hwp_path.read_text(encoding="utf-8").strip() or 0) if hwp_path.exists() else 1
     has_zram = any(d["is_zram"] for d in swap["devices"])
     swappiness_ok = swappiness <= 25 if swap["disk_swap_total_kb"] > 0 else swappiness >= 80
     tuned = has_zram and swappiness_ok and dirty_bytes >= 134217728 and vfs_cp <= 75 and min_ttl_ms >= 500
-    return {
+    data = {
         "tuned": tuned,
         "swappiness": swappiness,
         "vfs_cache_pressure": vfs_cp,
         "dirty_bytes": dirty_bytes,
         "min_ttl_ms": min_ttl_ms,
+        "hwp_dynamic_boost": hwp_boost,
         "zram_algo": swap["zram_algo"],
         "has_zram": has_zram,
         "disk_swap_prio_ok": all((d["prio"] <= 0) for d in swap["devices"] if not d["is_zram"]),
     }
+    _KERNEL_STATUS_CACHE["ts"] = now
+    _KERNEL_STATUS_CACHE["data"] = data
+    return dict(data)
 
 
 def generate_universal_kernel_script(target_user: Optional[str] = None) -> str:
@@ -311,6 +326,14 @@ if [ -f /sys/kernel/mm/lru_gen/min_ttl_ms ]; then
   cat >/etc/tmpfiles.d/99-ramplus-mglru.conf <<'EOF'
 # RAM MANAGEMENT++: protect active working-set pages from immediate eviction
 w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000
+EOF
+fi
+if [ -f /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost ]; then
+  echo 1 >/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost 2>/dev/null || true
+  mkdir -p /etc/tmpfiles.d
+  cat >/etc/tmpfiles.d/99-ramplus-hwp.conf <<'EOF'
+# RAM MANAGEMENT++: fast Intel HWP boost ramp on I/O wakeups & UI clicks
+w /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost - - - - 1
 EOF
 fi
 

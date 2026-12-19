@@ -64,6 +64,9 @@ Type=simple
 ExecStart=${BIN_DIR}/ram-management-plus daemon
 Restart=always
 RestartSec=3
+CPUQuota=5%
+MemoryHigh=48M
+MemoryMax=64M
 Environment=DISPLAY=${DISPLAY:-:0}
 Environment=XAUTHORITY=%h/.Xauthority
 
@@ -88,7 +91,7 @@ EOF
 fi
 
 if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-  nohup "${BIN_DIR}/ram-management-plus" tray >/dev/null 2>&1 &
+  setsid -f "${BIN_DIR}/ram-management-plus" tray </dev/null >/dev/null 2>&1 || true
 fi
 
 echo "[RAM++] Installed! Launch 'RAM MANAGEMENT++' from your app menu or run: ram-management-plus"

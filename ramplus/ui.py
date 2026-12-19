@@ -27,6 +27,7 @@ from ramplus.engine import (
     habits_summary,
     load_config,
     load_state,
+    read_status_snapshot,
     resolve_effective_profile,
     save_config,
     save_state,
@@ -219,9 +220,64 @@ button.profile-opt {
 button.profile-opt:hover {
     background-color: rgba(255, 255, 255, 0.12);
 }
-dialog.ramplus-modal, dialog.ramplus-modal box {
-    background-color: #FAFAFA;
+dialog.ramplus-modal {
+    background-color: #FFFFFF;
     color: #09090B;
+}
+dialog.ramplus-modal button box {
+    background-color: transparent;
+}
+.about-card {
+    background-color: #F4F4F5;
+    border: 1px solid #E4E4E7;
+    border-radius: 16px;
+    padding: 14px 16px;
+}
+.about-pill-ver {
+    background-color: #DCFCE7;
+    color: #166534;
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 11px;
+    font-weight: 700;
+}
+.about-pill-sha {
+    background-color: #E4E4E7;
+    color: #3F3F46;
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 10.5px;
+    font-weight: 600;
+    font-family: monospace;
+}
+.about-status-ok {
+    background-color: #DCFCE7;
+    color: #166534;
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 11px;
+    font-weight: 700;
+}
+.about-status-err {
+    background-color: #FEE2E2;
+    color: #991B1B;
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 11px;
+    font-weight: 700;
+}
+button.about-btn-close {
+    background-image: none;
+    background-color: #E4E4E7;
+    color: #18181B;
+    font-size: 12px;
+    font-weight: 600;
+    border: none;
+    border-radius: 999px;
+    padding: 6px 20px;
+}
+button.about-btn-close:hover {
+    background-color: #D4D4D8;
 }
 .badge-live {
     background-color: #DCFCE7;
@@ -260,7 +316,7 @@ def _sym_icon(name: str) -> Gtk.Image:
 
 
 def check_git_update_status(repo_dir: Optional[Path] = None) -> Dict[str, Any]:
-    """Fetches origin/main and either reports up-to-date commit state or pulls/reinstalls cleanly."""
+    """Safely fetches origin branch, detects dirty trees/timeouts, and fast-forward pulls + reinstalls."""
     rdir = repo_dir or _REPO_ROOT
     if not (rdir / ".git").exists():
         return {
@@ -269,48 +325,112 @@ def check_git_update_status(repo_dir: Optional[Path] = None) -> Dict[str, Any]:
             "title": "Standalone install (no .git folder)",
             "detail": f"Cannot auto-pull updates in: {rdir}",
         }
-    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=rdir, capture_output=True, text=True, timeout=10)
-    cur_sha = head.stdout.strip() or "unknown"
-    fetch = subprocess.run(["git", "fetch", "origin", "main"], cwd=rdir, capture_output=True, text=True, timeout=20)
-    if fetch.returncode != 0:
-        err = (fetch.stderr or fetch.stdout).strip() or "Could not reach origin/main."
-        return {"ok": False, "updated": False, "title": f"Update check failed (HEAD {cur_sha})", "detail": err}
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=rdir, capture_output=True, text=True, timeout=10, env=git_env
+        )
+        cur_sha = head.stdout.strip() or "unknown"
+        br_res = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=rdir, capture_output=True, text=True, timeout=10, env=git_env
+        )
+        branch = br_res.stdout.strip()
+        if not branch or branch == "HEAD":
+            branch = "main"
 
-    log_res = subprocess.run(
-        ["git", "log", "--oneline", "HEAD..origin/main"], cwd=rdir, capture_output=True, text=True, timeout=10
-    )
-    incoming = [ln.strip() for ln in log_res.stdout.splitlines() if ln.strip()]
-    if not incoming:
+        fetch = subprocess.run(
+            ["git", "fetch", "--quiet", "origin", branch],
+            cwd=rdir,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            env=git_env,
+        )
+        if fetch.returncode != 0:
+            err = (fetch.stderr or fetch.stdout).strip() or f"Could not reach origin/{branch}."
+            return {"ok": False, "updated": False, "title": f"Update check failed ({cur_sha})", "detail": err}
+
+        log_res = subprocess.run(
+            ["git", "log", "--oneline", f"HEAD..origin/{branch}"],
+            cwd=rdir,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=git_env,
+        )
+        incoming = [ln.strip() for ln in log_res.stdout.splitlines() if ln.strip()]
+        if not incoming:
+            return {
+                "ok": True,
+                "updated": False,
+                "title": f"Up to date — v{__version__} ({cur_sha})",
+                "detail": f"You are already running the latest commit on origin/{branch}.",
+            }
+
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=rdir,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=git_env,
+        )
+        if dirty.stdout.strip():
+            files = ", ".join(ln[3:].strip() for ln in dirty.stdout.splitlines()[:4])
+            return {
+                "ok": False,
+                "updated": False,
+                "title": f"{len(incoming)} update(s) ready — local edits detected",
+                "detail": f"Modified files blocked auto-pull: {files}\nCommit or stash them, then check again.",
+            }
+
+        pull = subprocess.run(
+            ["git", "pull", "--ff-only", "origin", branch],
+            cwd=rdir,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=25,
+            env=git_env,
+        )
+        if pull.returncode != 0:
+            err = (pull.stderr or pull.stdout).strip() or "Fast-forward pull failed."
+            return {"ok": False, "updated": False, "title": f"{len(incoming)} update(s) ready, pull blocked", "detail": err}
+
+        sub = subprocess.run(
+            ["bash", "./install.sh"],
+            cwd=rdir,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        new_sha = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=rdir, capture_output=True, text=True, timeout=10, env=git_env
+        ).stdout.strip() or cur_sha
+        commits_txt = "\n".join(f"• {c}" for c in incoming[:6])
+        if sub.returncode != 0:
+            err_tail = (sub.stderr or sub.stdout).strip()[-200:]
+            return {
+                "ok": False,
+                "updated": True,
+                "title": f"Pulled {cur_sha} → {new_sha} (install exit {sub.returncode})",
+                "detail": f"{commits_txt}\n\n{err_tail}" if err_tail else commits_txt,
+            }
         return {
             "ok": True,
-            "updated": False,
-            "title": f"Up to date — v{__version__} ({cur_sha})",
-            "detail": "You are already running the latest commit on GitHub (main).",
+            "updated": True,
+            "title": f"Updated cleanly: {cur_sha} → {new_sha}",
+            "detail": f"Installed latest commits:\n{commits_txt}\n\nClick 'Restart App' to load changes.",
         }
-
-    pull = subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=rdir, capture_output=True, text=True, timeout=25)
-    if pull.returncode != 0:
-        err = (pull.stderr or pull.stdout).strip() or "Local modifications blocked fast-forward pull."
-        return {"ok": False, "updated": False, "title": f"{len(incoming)} update(s) ready, pull blocked", "detail": err}
-
-    sub = subprocess.run(["bash", "./install.sh"], cwd=rdir, capture_output=True, text=True, timeout=25)
-    new_sha = subprocess.run(
-        ["git", "rev-parse", "--short", "HEAD"], cwd=rdir, capture_output=True, text=True, timeout=10
-    ).stdout.strip() or cur_sha
-    commits_txt = "\n".join(f"• {c}" for c in incoming[:6])
-    if sub.returncode != 0:
+    except subprocess.TimeoutExpired:
         return {
             "ok": False,
-            "updated": True,
-            "title": f"Pulled {cur_sha} → {new_sha} (install exit {sub.returncode})",
-            "detail": commits_txt,
+            "updated": False,
+            "title": "Update check timed out",
+            "detail": "GitHub did not respond in time. Check your connection and retry.",
         }
-    return {
-        "ok": True,
-        "updated": True,
-        "title": f"Updated cleanly: {cur_sha} → {new_sha}",
-        "detail": f"Installed latest commits:\n{commits_txt}\n\nClick 'Restart App' to load changes.",
-    }
 
 
 def _rounded_rect(cr: Any, x: float, y: float, w: float, h: float, r: float) -> None:
@@ -499,6 +619,9 @@ class RamPlusWindow(Gtk.Window):
         self._syncing = False
         self._bench_running = False
         self._level = "NORMAL"
+        self._win_focused = True
+        self._win_iconified = False
+        self._poll_ms = 2500
 
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         main_box.connect("draw", self._on_draw_backdrop)
@@ -515,7 +638,10 @@ class RamPlusWindow(Gtk.Window):
         self._build_layout(inner_pad)
 
         GLib.idle_add(self._refresh_once)
-        self._timer_id = GLib.timeout_add(2500, self._on_tick)
+        self._timer_id: Optional[int] = GLib.timeout_add(self._poll_ms, self._on_tick)
+        self.connect("window-state-event", self._on_window_state)
+        self.connect("focus-in-event", self._on_focus_change, True)
+        self.connect("focus-out-event", self._on_focus_change, False)
         self.connect("destroy", self._on_destroy)
 
     def _build_layout(self, root: Gtk.Box) -> None:
@@ -840,8 +966,38 @@ class RamPlusWindow(Gtk.Window):
         self._refresh_ui()
         return False
 
+    def _reschedule_timer(self, interval_ms: int) -> None:
+        if interval_ms == self._poll_ms and self._timer_id is not None:
+            return
+        if self._timer_id is not None:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = None
+        self._poll_ms = interval_ms
+        if interval_ms > 0:
+            self._timer_id = GLib.timeout_add(interval_ms, self._on_tick)
+
+    def _on_window_state(self, _w: Gtk.Widget, ev: Any) -> bool:
+        iconified = bool(ev.new_window_state & Gdk.WindowState.ICONIFIED)
+        if iconified != self._win_iconified:
+            self._win_iconified = iconified
+            if iconified:
+                self._reschedule_timer(0)
+            else:
+                self._reschedule_timer(2500 if self._win_focused else 10000)
+                GLib.idle_add(self._refresh_once)
+        return False
+
+    def _on_focus_change(self, _w: Gtk.Widget, _ev: Any, focused: bool) -> bool:
+        self._win_focused = focused
+        if not self._win_iconified:
+            self._reschedule_timer(2500 if focused else 10000)
+            if focused:
+                GLib.idle_add(self._refresh_once)
+        return False
+
     def _on_tick(self) -> bool:
-        self._refresh_ui()
+        if not self._win_iconified:
+            self._refresh_ui()
         return True
 
     def _on_destroy(self, *_args) -> None:
@@ -851,9 +1007,21 @@ class RamPlusWindow(Gtk.Window):
 
     def _refresh_ui(self) -> None:
         self.cfg = load_config()
-        st = load_state()
-        p = compute_pressure_snapshot()
-        games, _ = detect_running_games(scan_user_procs(), self.cfg)
+        snap = read_status_snapshot(max_age=15.0)
+        if snap is not None and isinstance(snap.get("pressure"), dict):
+            p = snap["pressure"]
+            games = list(snap.get("games") or [])
+            st = {
+                "gameboost_active": bool(snap.get("gameboost_active")),
+                "games": games,
+                "crash_shields": list(snap.get("crash_shields") or []),
+                "prewarmed_apps": list(snap.get("prewarmed_apps") or []),
+                "baseline": snap.get("baseline") or {},
+            }
+        else:
+            st = load_state()
+            p = compute_pressure_snapshot()
+            games, _ = detect_running_games(scan_user_procs(), self.cfg)
         sv = session_savings(p, st)
 
         level = p["level"]
@@ -1079,35 +1247,70 @@ class RamPlusWindow(Gtk.Window):
     def _on_open_about_modal(self, _btn: Gtk.Button) -> None:
         dlg = Gtk.Dialog(title=f"About {APP_NAME}", transient_for=self, flags=Gtk.DialogFlags.MODAL)
         dlg.get_style_context().add_class("ramplus-modal")
-        dlg.set_default_size(480, 320)
-        dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+        dlg.set_default_size(500, 340)
+        dlg.set_resizable(False)
 
         area = dlg.get_content_area()
-        area.set_spacing(10)
+        area.set_spacing(12)
         for edge in ("start", "end", "top", "bottom"):
-            getattr(area, f"set_margin_{edge}")(16)
+            getattr(area, f"set_margin_{edge}")(18)
 
         cur_sha = ""
         if (_REPO_ROOT / ".git").exists():
             try:
                 cur_sha = subprocess.check_output(
-                    ["git", "rev-parse", "--short", "HEAD"], cwd=_REPO_ROOT, text=True, stderr=subprocess.DEVNULL, timeout=3
+                    ["git", "rev-parse", "--short", "HEAD"],
+                    cwd=_REPO_ROOT,
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
                 ).strip()
             except Exception:
                 pass
-        sha_txt = f"  ({cur_sha})" if cur_sha else ""
 
-        hdr = Gtk.Label(xalign=0)
-        hdr.set_markup(f"<big><b>{APP_NAME}  v{__version__}{sha_txt}</b></big>")
-        area.pack_start(hdr, False, False, 0)
+        # Card 1: Clean identity, version pills & GitHub links
+        id_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        id_card.get_style_context().add_class("about-card")
+
+        title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        dot = Gtk.DrawingArea()
+        dot.set_size_request(14, 14)
+        dot.set_valign(Gtk.Align.CENTER)
+
+        def _draw_dot(_w: Gtk.Widget, cr: Any) -> bool:
+            cr.set_source_rgb(0.091, 0.797, 0.0)
+            cr.arc(7.0, 7.0, 6.0, 0, 2 * math.pi)
+            cr.fill()
+            return False
+
+        dot.connect("draw", _draw_dot)
+        title_row.pack_start(dot, False, False, 0)
+
+        lbl_app = Gtk.Label(xalign=0)
+        lbl_app.set_markup(f"<b>{APP_NAME}</b>")
+        lbl_app.get_style_context().add_class("hero-sub")
+        title_row.pack_start(lbl_app, False, False, 0)
+
+        lbl_ver = Gtk.Label(label=f"v{__version__}")
+        lbl_ver.get_style_context().add_class("about-pill-ver")
+        lbl_ver.set_valign(Gtk.Align.CENTER)
+        title_row.pack_start(lbl_ver, False, False, 0)
+
+        if cur_sha:
+            lbl_sha = Gtk.Label(label=cur_sha)
+            lbl_sha.get_style_context().add_class("about-pill-sha")
+            lbl_sha.set_valign(Gtk.Align.CENTER)
+            title_row.pack_start(lbl_sha, False, False, 0)
+        id_card.pack_start(title_row, False, False, 0)
 
         desc = Gtk.Label(
             label="Automatic Linux memory optimizer with LZ4 zram, focus-aware cgroup2 QoS, anti-hang shield & GameBoost.",
             xalign=0,
         )
         desc.set_line_wrap(True)
+        desc.set_max_width_chars(52)
         desc.get_style_context().add_class("row-sub")
-        area.pack_start(desc, False, False, 0)
+        id_card.pack_start(desc, False, False, 0)
 
         links_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         btn_prof = Gtk.Button(label="GitHub Profile (@realsamay)")
@@ -1123,55 +1326,90 @@ class RamPlusWindow(Gtk.Window):
         btn_repo.get_style_context().add_class("btn-sleek")
         btn_repo.connect("clicked", lambda *_: webbrowser.open(GITHUB_REPO_URL))
         links_row.pack_start(btn_repo, False, False, 0)
-        area.pack_start(links_row, False, False, 4)
+        id_card.pack_start(links_row, False, False, 2)
+        area.pack_start(id_card, False, False, 0)
 
-        area.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 4)
+        # Card 2: Software Updates with clear status pill, spinner & readable output
+        upd_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        upd_card.get_style_context().add_class("about-card")
 
-        upd_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        upd_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         spinner = Gtk.Spinner()
-        upd_title = Gtk.Label(xalign=0)
-        upd_title.set_markup("<b>Software Updates</b>")
-        upd_title.set_line_wrap(True)
+        spinner.set_no_show_all(True)
+        upd_hdr.pack_start(spinner, False, False, 0)
+
+        lbl_upd_h = Gtk.Label(xalign=0)
+        lbl_upd_h.set_markup("<b>Software Updates</b>")
+        lbl_upd_h.get_style_context().add_class("row-title")
+        upd_hdr.pack_start(lbl_upd_h, False, False, 0)
+
+        upd_badge = Gtk.Label(label="Ready")
+        upd_badge.get_style_context().add_class("badge-muted")
+        upd_badge.set_valign(Gtk.Align.CENTER)
+        upd_hdr.pack_start(upd_badge, False, False, 0)
+
         btn_chk = Gtk.Button(label="Check for Updates")
         btn_chk.set_image(_sym_icon("software-update-available-symbolic"))
         btn_chk.set_always_show_image(True)
         btn_chk.get_style_context().add_class("btn-kernel")
-        btn_restart = Gtk.Button(label="Restart App")
-        btn_restart.get_style_context().add_class("btn-sleek")
-        btn_restart.set_no_show_all(True)
-
-        upd_box.pack_start(spinner, False, False, 0)
-        upd_box.pack_start(upd_title, True, True, 0)
-        upd_box.pack_end(btn_restart, False, False, 0)
-        upd_box.pack_end(btn_chk, False, False, 0)
-        area.pack_start(upd_box, False, False, 0)
+        upd_hdr.pack_end(btn_chk, False, False, 0)
+        upd_card.pack_start(upd_hdr, False, False, 0)
 
         upd_detail = Gtk.Label(
-            label="Click 'Check for Updates' to compare with origin/main cleanly without closing.",
+            label="Checks origin/main on GitHub and reports exact commit status before pulling.",
             xalign=0,
         )
         upd_detail.set_line_wrap(True)
+        upd_detail.set_max_width_chars(56)
         upd_detail.set_selectable(True)
         upd_detail.get_style_context().add_class("muted-sm")
-        area.pack_start(upd_detail, False, False, 2)
+        upd_card.pack_start(upd_detail, False, False, 0)
+        area.pack_start(upd_card, True, True, 0)
+
+        # Clean bottom button bar
+        btm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_restart = Gtk.Button(label="Restart App")
+        btn_restart.get_style_context().add_class("btn-kernel")
+        btn_restart.set_no_show_all(True)
+        btm_row.pack_start(btn_restart, False, False, 0)
+
+        btn_close = Gtk.Button(label="Close")
+        btn_close.get_style_context().add_class("about-btn-close")
+        btn_close.connect("clicked", lambda *_: dlg.response(Gtk.ResponseType.CLOSE))
+        btm_row.pack_end(btn_close, False, False, 0)
+        area.pack_start(btm_row, False, False, 2)
+
+        def _set_badge(text: str, cls: str) -> None:
+            ctx = upd_badge.get_style_context()
+            for old in ("badge-muted", "about-status-ok", "about-status-err"):
+                ctx.remove_class(old)
+            ctx.add_class(cls)
+            upd_badge.set_text(text)
 
         def _finish_check(res: Dict[str, Any]) -> bool:
             spinner.stop()
+            spinner.hide()
             btn_chk.set_sensitive(True)
-            btn_chk.set_label("Check for Updates")
-            color = "#166534" if res["ok"] else "#B91C1C"
-            upd_title.set_markup(f'<span foreground="{color}"><b>{GLib.markup_escape_text(res["title"])}</b></span>')
-            upd_detail.set_text(res["detail"])
-            if res.get("updated"):
+            btn_chk.set_label("Check Again")
+            if res.get("updated") and res["ok"]:
+                _set_badge("Updated", "about-status-ok")
                 btn_restart.show()
+            elif res["ok"]:
+                _set_badge("Up to date", "about-status-ok")
+            else:
+                _set_badge("Needs attention", "about-status-err")
+            upd_detail.set_markup(
+                f"<b>{GLib.markup_escape_text(res['title'])}</b>\n{GLib.markup_escape_text(res['detail'])}"
+            )
             return False
 
         def _run_check(_w: Gtk.Button) -> None:
             btn_chk.set_sensitive(False)
             btn_chk.set_label("Checking...")
+            spinner.show()
             spinner.start()
-            upd_title.set_markup("<b>Fetching origin/main from GitHub...</b>")
-            upd_detail.set_text("Checking remote commits and working tree status. Please wait...")
+            _set_badge("Checking", "badge-muted")
+            upd_detail.set_text("Fetching origin branch from GitHub and verifying local checkout...")
 
             def worker() -> None:
                 try:
@@ -1183,7 +1421,12 @@ class RamPlusWindow(Gtk.Window):
             threading.Thread(target=worker, daemon=True).start()
 
         def _do_restart(_w: Gtk.Button) -> None:
-            subprocess.Popen([sys.executable, str(_REPO_ROOT / "ramplus" / "cli.py"), "ui"])
+            subprocess.Popen(
+                [sys.executable, str(_REPO_ROOT / "ramplus" / "cli.py"), "ui"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             dlg.destroy()
             Gtk.main_quit()
 

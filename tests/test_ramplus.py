@@ -391,13 +391,67 @@ class RamManagementPlusTests(unittest.TestCase):
 
             (non_git / ".git").mkdir()
             cp_sha = subprocess.CompletedProcess([], 0, stdout="abc1234\n", stderr="")
+            cp_br = subprocess.CompletedProcess([], 0, stdout="main\n", stderr="")
             cp_fetch = subprocess.CompletedProcess([], 0, stdout="", stderr="")
             cp_log = subprocess.CompletedProcess([], 0, stdout="", stderr="")
-            with mock.patch("subprocess.run", side_effect=[cp_sha, cp_fetch, cp_log]):
+            with mock.patch("subprocess.run", side_effect=[cp_sha, cp_br, cp_fetch, cp_log]):
                 up = ui.check_git_update_status(non_git)
             self.assertTrue(up["ok"])
             self.assertFalse(up["updated"])
             self.assertIn("Up to date", up["title"])
+
+            cp_log_new = subprocess.CompletedProcess([], 0, stdout="deadbeef fix: speed\n", stderr="")
+            cp_dirty = subprocess.CompletedProcess([], 0, stdout=" M ramplus/ui.py\n", stderr="")
+            with mock.patch("subprocess.run", side_effect=[cp_sha, cp_br, cp_fetch, cp_log_new, cp_dirty]):
+                blocked = ui.check_git_update_status(non_git)
+            self.assertFalse(blocked["ok"])
+            self.assertIn("local edits", blocked["title"])
+
+    def test_v140_snapshot_bus_cache_guards_and_hwp(self):
+        script = kernel.generate_universal_kernel_script("tester")
+        self.assertIn("99-ramplus-hwp.conf", script)
+        self.assertIn("hwp_dynamic_boost", script)
+        self.assertIn("min_ttl_ms", script)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            snap_file = td_path / "status.json"
+            with mock.patch.object(engine, "STATUS_FILE", snap_file):
+                engine.publish_status_snapshot({"level": "NORMAL", "avail_pct": 42.0}, {"gameboost_active": False}, [])
+                got = engine.read_status_snapshot(max_age=10.0)
+                self.assertIsNotNone(got)
+                self.assertEqual(got["pressure"]["avail_pct"], 42.0)
+
+            # Root-only smart_memory_purge must be a no-op when unprivileged
+            with mock.patch("os.geteuid", return_value=1000), mock.patch("builtins.open") as mopen:
+                engine.smart_memory_purge("CRITICAL")
+                mopen.assert_not_called()
+
+            # ALSA silent fast path must skip pactl completely
+            with mock.patch.object(engine, "_has_running_alsa_pcm", return_value=False), \
+                 mock.patch("subprocess.check_output") as msub:
+                self.assertEqual(engine.get_audio_active_pids(), set())
+                msub.assert_not_called()
+
+            # Transition-cached cgroup write skips duplicate sysfs writes
+            cg = td_path / "cg"
+            cg.mkdir()
+            (cg / "io.weight").write_text("100")
+            engine._CG_WRITE_CACHE.clear()
+            engine._write_cg_cached(cg, "io.weight", "500")
+            self.assertEqual((cg / "io.weight").read_text(), "500")
+            (cg / "io.weight").write_text("sentinel")
+            engine._write_cg_cached(cg, "io.weight", "500")
+            self.assertEqual((cg / "io.weight").read_text(), "sentinel")
+
+            # Also verify save_state dirty check skips redundant write when identical
+            st_file = td_path / "state.json"
+            engine._STATE_CACHE.clear()
+            with mock.patch.object(engine, "STATE_FILE", st_file):
+                engine.save_state({"a": 1})
+                ino1 = st_file.stat().st_ino
+                engine.save_state({"a": 1})
+                self.assertEqual(st_file.stat().st_ino, ino1)
 
     def test_closing_stutter_guards_compositor_io_psi_and_appimage_discovery(self):
         with tempfile.TemporaryDirectory() as td:

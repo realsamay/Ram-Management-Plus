@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import gc
 import json
 import os
 import platform
@@ -29,8 +30,11 @@ CONFIG_DIR = HOME / ".config" / "ram-management-plus"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 LEGACY_GB_CONFIG = HOME / ".config" / "gameboost" / "config.json"
 STATE_DIR = HOME / ".local" / "state" / "ram-management-plus"
-STATE_FILE = STATE_DIR / "state.json"
 HABITS_FILE = STATE_DIR / "habits.json"
+_XDG_RUN = Path(os.environ.get("XDG_RUNTIME_DIR", "")) if os.environ.get("XDG_RUNTIME_DIR") else None
+RUNTIME_DIR = (_XDG_RUN / "ram-management-plus") if (_XDG_RUN is not None and _XDG_RUN.is_dir()) else STATE_DIR
+STATE_FILE = RUNTIME_DIR / "state.json"
+STATUS_FILE = RUNTIME_DIR / "status.json"
 
 WORKER_PROC_FLAGS = (
     "--type=renderer",
@@ -81,7 +85,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "notifications": True,
     "tray_enabled": True,
     "poll_interval_seconds": 2.0,
-    "focus_check_interval_seconds": 0.2,
     "protected_labels": [],
     "game_matchers": [
         {"name": "Sober (Roblox)", "cmdline_any": ["org.vinegarhq.Sober", "/app/bin/sober"], "comm_any": ["sober"]},
@@ -211,11 +214,19 @@ def load_state() -> Dict[str, Any]:
 
 
 def save_state(state: Dict[str, Any]) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(state, indent=2) + "\n"
+    if _STATE_CACHE.get("json") == encoded and STATE_FILE.exists():
+        return
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(encoded, encoding="utf-8")
     os.replace(tmp, STATE_FILE)
-    _STATE_CACHE.clear()
+    try:
+        st = STATE_FILE.stat()
+        _STATE_CACHE["key"] = (str(STATE_FILE), st.st_mtime_ns, st.st_size, st.st_ino)
+        _STATE_CACHE["json"] = encoded
+    except OSError:
+        _STATE_CACHE.clear()
 
 
 def clear_state() -> None:
@@ -224,6 +235,44 @@ def clear_state() -> None:
         STATE_FILE.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def publish_status_snapshot(
+    pressure: Dict[str, Any],
+    state: Dict[str, Any],
+    games: List[str],
+) -> None:
+    """Writes one compact RAM-only snapshot on tmpfs so tray/UI skip duplicate /proc scans."""
+    try:
+        STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "ts": round(time.time(), 2),
+            "pressure": pressure,
+            "games": games,
+            "gameboost_active": bool(state.get("gameboost_active")),
+            "crash_shields": list(state.get("crash_shields") or [])[-3:],
+            "prewarmed_apps": list(state.get("prewarmed_apps") or [])[:4],
+            "baseline": state.get("baseline") or {},
+        }
+        tmp = STATUS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, STATUS_FILE)
+    except OSError:
+        pass
+
+
+def read_status_snapshot(max_age: float = 15.0) -> Optional[Dict[str, Any]]:
+    """Reads daemon's tmpfs snapshot if fresh; returns None if daemon is stopped or stale."""
+    try:
+        data = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and (time.time() - float(data.get("ts", 0.0))) <= max_age:
+            return data
+    except Exception:
+        pass
+    return None
+
+
+_PROC_META_CACHE: Dict[Tuple[int, int], Tuple[str, str]] = {}
 
 
 def get_proc_info(pid: int) -> Optional[Dict[str, Any]]:
@@ -240,9 +289,16 @@ def get_proc_info(pid: int) -> Optional[Dict[str, Any]]:
         cpu_ticks = int(after[11]) + int(after[12])
         starttime = int(after[19])
         state_char = after[0]
-        comm = (base / "comm").read_text(encoding="utf-8", errors="ignore").strip()
-        cmd_raw = (base / "cmdline").read_bytes()
-        cmdline = cmd_raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+        meta_key = (pid, starttime)
+        meta = _PROC_META_CACHE.get(meta_key)
+        if meta is None:
+            comm = (base / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+            cmd_raw = (base / "cmdline").read_bytes()
+            cmdline = cmd_raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+            meta = (comm, cmdline)
+            _PROC_META_CACHE[meta_key] = meta
+        else:
+            comm, cmdline = meta
         rss_kb = 0
         swap_kb = 0
         for line in (base / "status").read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -268,6 +324,7 @@ def get_proc_info(pid: int) -> Optional[Dict[str, Any]]:
 def scan_user_procs() -> List[Dict[str, Any]]:
     uid = os.getuid()
     procs: List[Dict[str, Any]] = []
+    live_keys: Set[Tuple[int, int]] = set()
     try:
         for entry in os.scandir("/proc"):
             if not entry.name.isdigit():
@@ -280,8 +337,13 @@ def scan_user_procs() -> List[Dict[str, Any]]:
             info = get_proc_info(int(entry.name))
             if info is not None:
                 procs.append(info)
+                live_keys.add((info["pid"], info["starttime"]))
     except OSError:
         pass
+    if len(_PROC_META_CACHE) > len(live_keys) + 32:
+        for k in list(_PROC_META_CACHE):
+            if k not in live_keys:
+                _PROC_META_CACHE.pop(k, None)
     return procs
 
 
@@ -303,19 +365,26 @@ def get_active_window_id() -> Optional[str]:
         return None
 
 
+_WIN_INFO_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
 def get_focused_window_info(wid: Optional[str] = None) -> Dict[str, Any]:
-    """Reads focused X11 window PID, WM_CLASS, WM_NAME, and _GTK_APPLICATION_ID (handles Flatpak PID namespaces)."""
+    """Reads focused X11 window metadata with a short per-window cache to avoid 250ms xprop stalls."""
     info: Dict[str, Any] = {"wid": wid, "pid": None, "wm_class": "", "wm_name": "", "gtk_app_id": ""}
     wid = wid or get_active_window_id()
     info["wid"] = wid
     if not wid or not shutil.which("xprop"):
         return info
+    now = time.monotonic()
+    cached = _WIN_INFO_CACHE.get(wid)
+    if cached is not None and (now - cached[0]) < 30.0 and "not responding" not in (cached[1].get("wm_name") or ""):
+        return dict(cached[1])
     try:
         out = subprocess.check_output(
             ["xprop", "-id", wid, "_NET_WM_PID", "WM_CLASS", "WM_NAME", "_GTK_APPLICATION_ID"],
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=0.25,
+            timeout=0.2,
         )
         for line in out.splitlines():
             if line.startswith("_NET_WM_PID") and "=" in line:
@@ -328,6 +397,9 @@ def get_focused_window_info(wid: Optional[str] = None) -> Dict[str, Any]:
                 info["wm_name"] = line.split("=", 1)[1].strip().strip('"').lower()
             elif line.startswith("_GTK_APPLICATION_ID") and "=" in line:
                 info["gtk_app_id"] = line.split("=", 1)[1].strip().strip('"').lower()
+        if len(_WIN_INFO_CACHE) >= 64:
+            _WIN_INFO_CACHE.clear()
+        _WIN_INFO_CACHE[wid] = (now, dict(info))
     except Exception:
         pass
     return info
@@ -369,9 +441,27 @@ def match_window_label(
     return None
 
 
+def _has_running_alsa_pcm() -> Optional[bool]:
+    """Ultra-fast (<0.1ms) check via /proc/asound whether any audio stream is RUNNING."""
+    asound = Path("/proc/asound")
+    if not asound.is_dir():
+        return None
+    saw_any = False
+    for st in asound.glob("card*/pcm*/sub*/status"):
+        saw_any = True
+        try:
+            if "state: RUNNING" in st.read_text(encoding="utf-8", errors="ignore"):
+                return True
+        except OSError:
+            continue
+    return False if saw_any else None
+
+
 def get_audio_active_pids() -> Set[int]:
-    """Returns PIDs actively outputting or capturing audio via PulseAudio/PipeWire."""
+    """Returns PIDs actively outputting or capturing audio, skipping 1s pactl calls when silent."""
     pids: Set[int] = set()
+    if _has_running_alsa_pcm() is False:
+        return pids
     if not shutil.which("pactl"):
         return pids
     for subcmd in ("sink-inputs", "source-outputs"):
@@ -380,7 +470,7 @@ def get_audio_active_pids() -> Set[int]:
                 ["pactl", "list", subcmd],
                 stderr=subprocess.DEVNULL,
                 text=True,
-                timeout=0.5,
+                timeout=0.2,
             )
             corked = False
             cur_pid: Optional[int] = None
@@ -504,11 +594,30 @@ def _match_host_label_for_appimage(path: Path, cfg: Optional[Dict[str, Any]] = N
     return raw.strip("-_") or path.stem
 
 
+_ASSET_PATHS_CACHE: Dict[str, Any] = {}
+
+
+def _dir_mtime_ns(p: Path) -> int:
+    try:
+        return p.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 def discover_app_asset_paths(
     extra_paths: Optional[Dict[str, str]] = None,
     cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, List[Path]]:
-    """Collects non-ephemeral host binaries, shared Chromium blobs, and ~/Applications/*.AppImage paths."""
+    """Collects host binaries, Chromium blobs & AppImages with mtime/TTL caching (avoids 1s HDD walks)."""
+    apps_dir = HOME / "Applications"
+    fp_sys = Path("/var/lib/flatpak/app")
+    fp_usr = HOME / ".local/share/flatpak/app"
+    extra_key = tuple(sorted((k, v) for k, v in (extra_paths or {}).items()))
+    cache_key = (str(HOME), _dir_mtime_ns(apps_dir), _dir_mtime_ns(fp_sys), _dir_mtime_ns(fp_usr), extra_key)
+    now = time.monotonic()
+    if _ASSET_PATHS_CACHE.get("key") == cache_key and (now - _ASSET_PATHS_CACHE.get("ts", 0.0)) < 600.0:
+        return {k: list(v) for k, v in _ASSET_PATHS_CACHE["data"].items()}
+
     all_map: Dict[str, List[Path]] = {lbl: list(paths) for lbl, paths in APP_BINARY_PATHS.items()}
     for lbl, exe_str in (extra_paths or {}).items():
         if not exe_str or exe_str.startswith("/tmp/.mount_") or exe_str.startswith("/app/"):
@@ -517,14 +626,13 @@ def discover_app_asset_paths(
         if p not in all_map.setdefault(lbl, []):
             all_map[lbl].append(p)
 
-    apps_dir = HOME / "Applications"
     if apps_dir.is_dir():
         for appimg in sorted(apps_dir.glob("*.AppImage")):
             lbl = _match_host_label_for_appimage(appimg, cfg)
             if appimg not in all_map.setdefault(lbl, []):
                 all_map[lbl].append(appimg)
 
-    for fp_root in (Path("/var/lib/flatpak/app"), HOME / ".local/share/flatpak/app"):
+    for fp_root in (fp_sys, fp_usr):
         if not fp_root.is_dir():
             continue
         for app_dir in sorted(fp_root.iterdir()):
@@ -544,6 +652,9 @@ def discover_app_asset_paths(
                     if cand.is_file() and cand not in all_map.setdefault(lbl, []):
                         all_map[lbl].append(cand)
                         break
+    _ASSET_PATHS_CACHE["key"] = cache_key
+    _ASSET_PATHS_CACHE["ts"] = now
+    _ASSET_PATHS_CACHE["data"] = {k: list(v) for k, v in all_map.items()}
     return all_map
 
 
@@ -755,18 +866,31 @@ def _cg_mem_pressure_some10(cg: Path) -> float:
 
 
 def smart_memory_purge(pressure_level: str) -> None:
-    """Safely drop caches if pressure is elevated or periodically."""
-    if pressure_level in ("ELEVATED", "CRITICAL"):
-        try:
-            # Drop dentries and inodes (2) to recover memory safely without flushing active pagecache (1).
-            with open("/proc/sys/vm/drop_caches", "w") as f:
-                f.write("2")
-        except OSError:
-            pass
-
+    """Safely drop dentries/inodes only when running as root (avoids silent PermissionError noise)."""
+    if os.geteuid() != 0 or pressure_level not in ("ELEVATED", "CRITICAL"):
+        return
+    try:
+        with open("/proc/sys/vm/drop_caches", "w", encoding="utf-8") as f:
+            f.write("2")
+    except OSError:
+        pass
 
 
 _RECLAIM_COOLDOWN_TS: Dict[Path, float] = {}
+_CG_WRITE_CACHE: Dict[Tuple[Path, str], str] = {}
+
+
+def _write_cg_cached(cg: Path, fname: str, val: str) -> None:
+    key = (cg, fname)
+    if _CG_WRITE_CACHE.get(key) == val:
+        return
+    f = cg / fname
+    if f.exists():
+        try:
+            f.write_text(val, encoding="utf-8")
+            _CG_WRITE_CACHE[key] = val
+        except OSError:
+            pass
 
 
 def focus_ram_and_reclaim(
@@ -781,7 +905,7 @@ def focus_ram_and_reclaim(
     pause_reclaim: bool = False,
     compositor_pids: Optional[Set[int]] = None,
 ) -> int:
-    """Applies macOS-style cgroup2 QoS, compositor protection, and IO-aware zram reclaim without stutters."""
+    """Applies transition-cached cgroup2 CPU/IO/memory QoS and safe zram reclaim without stutters."""
     fg_cgs = {cg for pid in focused_pids if (cg := _proc_cgroup_dir(pid)) is not None}
     comp_cgs = {cg for pid in (compositor_pids or set()) if (cg := _proc_cgroup_dir(pid)) is not None}
     guard_cgs = {cg for pid in (guard_pids or set()) if (cg := _proc_cgroup_dir(pid)) is not None}
@@ -789,36 +913,23 @@ def focus_ram_and_reclaim(
 
     fg_mem_low = "402653184" if game_active else "268435456"
     for cg in fg_cgs:
-        for fname, val in (("cpu.weight", "400"), ("memory.low", fg_mem_low)):
-            f = cg / fname
-            if f.exists():
-                try:
-                    f.write_text(val, encoding="utf-8")
-                except OSError:
-                    pass
+        _write_cg_cached(cg, "cpu.weight", "400")
+        _write_cg_cached(cg, "memory.low", fg_mem_low)
+        _write_cg_cached(cg, "io.weight", "500")
 
     # Keep the desktop compositor responsive and out of slow swap so closing giant apps never freezes input.
     for cg in comp_cgs - fg_cgs:
-        for fname, val in (("cpu.weight", "450"), ("memory.low", "134217728")):
-            f = cg / fname
-            if f.exists():
-                try:
-                    f.write_text(val, encoding="utf-8")
-                except OSError:
-                    pass
+        _write_cg_cached(cg, "cpu.weight", "450")
+        _write_cg_cached(cg, "memory.low", "134217728")
+        _write_cg_cached(cg, "io.weight", "500")
 
     # Protected/audio/closing apps stay snappy during shutdown or playback.
     for cg in guard_cgs - fg_cgs - comp_cgs:
-        cw = cg / "cpu.weight"
-        if cw.exists():
-            try:
-                cw.write_text("200", encoding="utf-8")
-            except OSError:
-                pass
+        _write_cg_cached(cg, "cpu.weight", "200")
+        _write_cg_cached(cg, "io.weight", "200")
 
     reclaimed_cgs = 0
     # Never reclaim when zram >= 72%, HDD I/O is stalling (io_psi >= 12), game is active, or pressure is below CRITICAL.
-    # Preserves 1-1.5GB remaining RAM warm and prevents premature zram compression/stutter.
     zram_limit = 72.0
     can_reclaim_to_zram = (
         not pause_reclaim
@@ -832,20 +943,10 @@ def focus_ram_and_reclaim(
     psi_cap = 6.0 if (crash_prevent and pressure_level == "CRITICAL") else 4.0
     now = time.monotonic()
     for cg in bg_cgs:
-        cw = cg / "cpu.weight"
-        if cw.exists():
-            try:
-                # Apple-style App Nap: moderately throttle background app CPU weight (35 instead of 15)
-                # This prevents starving game launchers and essential background tasks while reducing impact.
-                cw.write_text("35", encoding="utf-8")
-            except OSError:
-                pass
-        ml = cg / "memory.low"
-        if ml.exists():
-            try:
-                ml.write_text("0", encoding="utf-8")
-            except OSError:
-                pass
+        # Moderately throttle background app CPU/IO weight without starving essential background tasks.
+        _write_cg_cached(cg, "cpu.weight", "35")
+        _write_cg_cached(cg, "memory.low", "0")
+        _write_cg_cached(cg, "io.weight", "50")
         if can_reclaim_to_zram and (now - _RECLAIM_COOLDOWN_TS.get(cg, 0.0)) >= cooldown:
             if _cg_mem_pressure_some10(cg) < psi_cap:
                 mr = cg / "memory.reclaim"
@@ -1057,7 +1158,7 @@ def compute_pressure_snapshot() -> Dict[str, Any]:
         "psi_mem_full10": psi_mem["full_avg10"],
         "psi_io_some10": psi_io["some_avg10"],
         "psi_io_full10": psi_io["full_avg10"],
-        "kernel": detect_kernel_tuning_status(),
+        "kernel": detect_kernel_tuning_status(swap=swap, max_age=60.0),
     }
 
 
@@ -1457,10 +1558,34 @@ class RamPlusDaemon:
     def _get_audio_pids(self, cfg: Dict[str, Any], now: float) -> Set[int]:
         if not cfg.get("audio_safe_guard", True):
             return set()
-        if (now - self._audio_cache_ts) >= 4.0:
+        if (now - self._audio_cache_ts) >= 15.0:
             self._audio_pids_cache = get_audio_active_pids()
             self._audio_cache_ts = now
         return self._audio_pids_cache
+
+    def _self_clean(self, now: float, active_labels: Set[str]) -> None:
+        """Prunes dead cache entries and trims fragmented glibc heap without restarting."""
+        for cg in list(_RECLAIM_COOLDOWN_TS):
+            if not cg.exists():
+                _RECLAIM_COOLDOWN_TS.pop(cg, None)
+        for key in list(_CG_WRITE_CACHE):
+            if not key[0].exists():
+                _CG_WRITE_CACHE.pop(key, None)
+        for path in list(_WARMED_CACHE_TS):
+            if (now - _WARMED_CACHE_TS[path]) > 1800.0:
+                _WARMED_CACHE_TS.pop(path, None)
+        for wid in list(_WIN_INFO_CACHE):
+            if (now - _WIN_INFO_CACHE[wid][0]) > 120.0:
+                _WIN_INFO_CACHE.pop(wid, None)
+        for lbl in list(self._label_last_active):
+            if lbl not in active_labels and (time.time() - self._label_last_active[lbl]) > 3600.0:
+                self._label_last_active.pop(lbl, None)
+        gc.collect()
+        if _LIBC is not None and hasattr(_LIBC, "malloc_trim"):
+            try:
+                _LIBC.malloc_trim(0)
+            except Exception:
+                pass
 
     def _wake_label_with_habits(
         self,
@@ -1576,12 +1701,15 @@ class RamPlusDaemon:
         print("[RAM++] Engine started (xprop-spy ~0% CPU + Power/IO QoS + Crash Shield + Pre-Warm).", flush=True)
         last_heavy_scan = 0.0
         last_prewarm = 0.0
+        last_clean = time.monotonic()
+        gb_lost_focus_since: Optional[float] = None
         crisis_streak = 0
         last_relief_ts = 0.0
         prev_fast_pids: Set[int] = set()
         last_wid: Optional[str] = None
         last_win_info: Dict[str, Any] = {}
         cached_procs_by_pid: Dict[int, Dict[str, Any]] = {}
+        eff_poll_sec = 2.0
 
         while self.running:
             now = time.monotonic()
@@ -1590,19 +1718,19 @@ class RamPlusDaemon:
                 st = load_state()
                 if st.get("frozen") or st.get("paused_services") or st.get("gameboost_active") or st.get("baseline"):
                     deactivate_all(cfg, st)
-                time.sleep(1.5)
+                time.sleep(3.0)
                 continue
 
             state = load_state()
 
-            # Use event-driven xprop -spy wid directly without re-forking xprop every 0.4s when desktop focused
+            # Use event-driven xprop -spy wid directly (zero periodic xprop forks)
             wid = self._focus_watcher.latest_wid if self._focus_watcher._proc else get_active_window_id()
             if wid != last_wid or "not responding" in (last_win_info.get("wm_name") or ""):
                 last_win_info = get_focused_window_info(wid)
                 last_wid = wid
             focused_label = match_window_label(last_win_info, cfg, cached_procs_by_pid or None)
 
-            # Fast 200ms spawn + close detector: accelerate newly launched apps and exiting heavy apps immediately
+            # Adaptive PID check on focus events or every eff_poll_sec (never 0.4s spin)
             try:
                 cur_pid_nums = {int(e.name) for e in os.scandir("/proc") if e.name.isdigit()}
             except OSError:
@@ -1627,10 +1755,9 @@ class RamPlusDaemon:
                 self._prev_focused_label = focused_label
             self._focus_wake_pass(focused_label, last_win_info.get("pid"), state, cfg)
 
-            poll_sec = float(cfg.get("poll_interval_seconds", 2.0))
-            if (now - last_heavy_scan) < poll_sec:
+            if (now - last_heavy_scan) < eff_poll_sec:
                 self._focus_watcher.event.clear()
-                self._focus_watcher.event.wait(timeout=min(0.4, max(0.05, poll_sec - (now - last_heavy_scan))))
+                self._focus_watcher.event.wait(timeout=min(2.0, max(0.25, eff_poll_sec - (now - last_heavy_scan))))
                 continue
             last_heavy_scan = now
 
@@ -1661,6 +1788,15 @@ class RamPlusDaemon:
             if state.get("games_running", []) != game_names:
                 state["games_running"] = game_names
                 save_state(state)
+
+            # Adaptive poll backoff: 8s calm, 4s moderate, 2s critical/gaming
+            base_poll = max(2.0, float(cfg.get("poll_interval_seconds", 2.0)))
+            if game_pids or pressure["level"] == "CRITICAL":
+                eff_poll_sec = base_poll
+            elif pressure["level"] == "ELEVATED":
+                eff_poll_sec = max(4.0, base_poll)
+            else:
+                eff_poll_sec = max(8.0, base_poll)
 
             # Async IO-safe Smart Pre-Warm: populate Page Cache when RAM has >=18% headroom and HDD I/O is quiet
             if (
@@ -1734,11 +1870,21 @@ class RamPlusDaemon:
                 elif label not in self._label_last_active:
                     self._label_last_active[label] = wall_now
 
-            # 1. GameBoost auto-trigger — active only while a game window is ACTUALLY focused (or manual boost)
+            # 1. GameBoost auto-trigger with 6s debounce when losing focus (stops 2s ON/OFF flap storms)
             auto_gb = cfg.get("auto_gameboost_enabled", True)
             manual_gb = bool(state.get("manual_gameboost"))
             focused_is_game = bool(game_pids) and (manual_gb or is_game_window_focused(last_win_info, game_pid_set, cfg))
-            gb_active = bool(game_pids and auto_gb and focused_is_game) or manual_gb
+            gb_want = bool(game_pids and auto_gb and focused_is_game) or manual_gb
+            if gb_want:
+                gb_lost_focus_since = None
+                gb_active = True
+            elif state.get("gameboost_active") and game_pids and auto_gb and not manual_gb:
+                if gb_lost_focus_since is None:
+                    gb_lost_focus_since = now
+                gb_active = (now - gb_lost_focus_since) < 6.0
+            else:
+                gb_lost_focus_since = None
+                gb_active = False
 
             if gb_active:
                 was_active = bool(state.get("gameboost_active"))
@@ -1892,9 +2038,14 @@ class RamPlusDaemon:
                 last_relief_ts,
             )
 
+            publish_status_snapshot(pressure, state, game_names)
+            if (now - last_clean) >= 900.0:
+                self._self_clean(now, set(grouped))
+                last_clean = now
+
             self.habits.maybe_save(now)
             self._focus_watcher.event.clear()
-            self._focus_watcher.event.wait(timeout=poll_sec)
+            self._focus_watcher.event.wait(timeout=eff_poll_sec)
 
 
 def was_game_notified(state: Dict[str, Any]) -> bool:

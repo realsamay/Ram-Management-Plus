@@ -14,11 +14,12 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 
 from ramplus.engine import (
-    STATE_DIR,
+    RUNTIME_DIR,
     compute_pressure_snapshot,
     compute_tray_dot_state,
     load_config,
     load_state,
+    read_status_snapshot,
     save_config,
     session_savings,
 )
@@ -166,8 +167,19 @@ class TrayDotApplet:
             self._set_visible(False)
             return True
         self._set_visible(True)
-        st = load_state()
-        p = compute_pressure_snapshot()
+        snap = read_status_snapshot(max_age=15.0)
+        if snap is not None and isinstance(snap.get("pressure"), dict):
+            p = snap["pressure"]
+            st = {
+                "gameboost_active": snap.get("gameboost_active", False),
+                "games": snap.get("games") or [],
+                "games_running": snap.get("games") or [],
+                "crash_shields": snap.get("crash_shields") or [],
+                "baseline": snap.get("baseline") or {},
+            }
+        else:
+            st = load_state()
+            p = compute_pressure_snapshot()
         sv = session_savings(p, st)
         dot = compute_tray_dot_state(p, st, cfg)
         self._color = dot["color"]
@@ -201,8 +213,8 @@ class TrayDotApplet:
 
 
 def launch_tray() -> int:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lock_file = open(STATE_DIR / "tray.lock", "w", encoding="utf-8")
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    lock_file = open(RUNTIME_DIR / "tray.lock", "w", encoding="utf-8")
     try:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
